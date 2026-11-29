@@ -16,7 +16,9 @@
 //                                                                              //
 // ---------------------------------------------------------------------------- //
 
+using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net.Http;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -59,10 +61,35 @@ namespace Tuvi.Core.Dec.Web.Impl
         public async Task<string> SendAsync(string address, string hash, CancellationToken cancellationToken)
         {
             var uri = $"{Url}/send?address={Escape(address)}&hash={Escape(hash)}&code=testnet";
-            using (var response = await _httpClient.GetAsync(uri, cancellationToken).ConfigureAwait(false))
+            cancellationToken.ThrowIfCancellationRequested();
+            try
             {
-                response.EnsureSuccessStatusCode();
-                return await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                {
+                    deadline.CancelAfter(_httpClient.Timeout);
+                    using (var response = await _httpClient.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, deadline.Token).ConfigureAwait(false))
+                    {
+                        if (!response.IsSuccessStatusCode)
+                        {
+                            throw new DecPublicationException(DecPublicationOutcome.Rejected, 0,
+                                                        "HTTPS reference publication was rejected with status " + ((int)response.StatusCode).ToString(System.Globalization.CultureInfo.InvariantCulture) + ".");
+                        }
+                        // Read the complete acknowledgement, while retaining a known HTTP refusal even if its body is lost.
+                        using (var body = await response.Content.ReadAsStreamAsync().ConfigureAwait(false))
+                        {
+                            using (var buffer = new MemoryStream())
+                            {
+                                await body.CopyToAsync(buffer, 81920, deadline.Token).ConfigureAwait(false);
+                                return Encoding.UTF8.GetString(buffer.ToArray());
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception error) when (error is HttpRequestException || error is IOException || error is OperationCanceledException)
+            {
+                throw new DecPublicationException(DecPublicationOutcome.Unknown, 0,
+                    "The HTTPS publication result is unknown. The recipient may already have the reference. Do not resend automatically.", error);
             }
         }
 
@@ -80,10 +107,30 @@ namespace Tuvi.Core.Dec.Web.Impl
         public async Task<byte[]> GetAsync(string hash, CancellationToken cancellationToken)
         {
             var uri = $"{Url}/get?hash={Escape(hash)}&code=testnet";
-            using (var response = await _httpClient.GetAsync(uri, cancellationToken).ConfigureAwait(false))
+            try
             {
-                response.EnsureSuccessStatusCode();
-                return await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                using (var response = await _httpClient.GetAsync(uri, cancellationToken).ConfigureAwait(false))
+                {
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        // Preserve status on netstandard2.0, where HttpRequestException has no StatusCode property.
+                        // Even 404 is a retryable observation, not proof that an opaque object hash is permanently absent.
+                        throw new DecDownloadException((int)response.StatusCode);
+                    }
+                    return await response.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                throw new DecDownloadException("DEC object download timed out.", ex);
+            }
+            catch (HttpRequestException ex)
+            {
+                throw new DecDownloadException("DEC object download failed.", ex);
+            }
+            catch (IOException ex)
+            {
+                throw new DecDownloadException("DEC object download failed.", ex);
             }
         }
 

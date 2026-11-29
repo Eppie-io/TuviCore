@@ -7,3 +7,6 @@
 [submodule "gitmodules/proton-cs-client"]
 	path = gitmodules/proton-cs-client
 	url = ../../Eppie-io/proton-cs-client.git
+[submodule "gitmodules/TuviSBBS"]
+	path = gitmodules/TuviSBBS
+	url = ../../Eppie-io/TuviSBBS.git

@@ -226,7 +226,7 @@ namespace Tuvi.Core.DataStorage.Impl
         }
     }
 
-    internal class DataStorage : KeyStorage, IDataStorage, Proton.IStorage
+    internal partial class DataStorage : KeyStorage, IDataStorage, Proton.IStorage
     {
         const long NullDateTicks = -1;
 
@@ -433,6 +433,7 @@ namespace Tuvi.Core.DataStorage.Impl
         private void DeleteAccount(DbConnection db, Account account, CancellationToken cancellationToken)
         {
             var connection = db.Connection;
+            DeleteDeliveryAccount(connection, account.Email.Address.ToUpperInvariant());
             var folders = connection.Table<Folder>().Where(x => x.AccountId == account.Id).ToList(cancellationToken);
             foreach (var folder in folders)
             {

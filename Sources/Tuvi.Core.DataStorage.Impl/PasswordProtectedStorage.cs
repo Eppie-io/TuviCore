@@ -142,6 +142,9 @@ namespace Tuvi.Core.DataStorage.Impl
                 t.CreateTables<Entities.Message, ProtectionInfo, SignatureInfo, Attachment, MessageEmailAddress>();
                 t.CreateTable<MessageContact>();
                 t.CreateTable<DecMessage>();
+                t.CreateTable<DeliveryReferenceRow>();
+                t.CreateTable<DeliveryMailboxRow>();
+                t.CreateTable<DeliveryOutboxRow>();
                 t.CreateTable<SettingsTable>();
                 t.CreateTable<AccountGroup>();
                 t.CreateTable<Proton.Message>();
@@ -154,6 +157,9 @@ namespace Tuvi.Core.DataStorage.Impl
                 t.CreateIndex(nameof(ProtonMessageIdV3), new[] { nameof(ProtonMessageIdV3.AccountId), nameof(ProtonMessageIdV3.MessageId) }, unique: true);
                 t.CreateIndex(nameof(ProtonMessageLabelV2), new[] { nameof(ProtonMessageLabelV2.AccountId), nameof(ProtonMessageLabelV2.MessageId), nameof(ProtonMessageLabelV2.LabelId) }, unique: true);
                 t.CreateIndex(nameof(ProtonLabelV3), new[] { nameof(ProtonLabelV3.AccountId), nameof(ProtonLabelV3.LabelId) }, unique: true);
+                t.CreateIndex(nameof(DeliveryReferenceRow), new[] { nameof(DeliveryReferenceRow.Account), nameof(DeliveryReferenceRow.EnvelopeHash) }, unique: true);
+                t.CreateIndex(nameof(DeliveryReferenceRow), new[] { nameof(DeliveryReferenceRow.Account), nameof(DeliveryReferenceRow.Imported), nameof(DeliveryReferenceRow.NextAttemptUtc), nameof(DeliveryReferenceRow.Id) }, unique: false);
+                t.Execute($"CREATE INDEX IF NOT EXISTS DeliveryOutboxActive ON DeliveryOutboxRow(Id) WHERE Status <> {(int)SbbsOutboxStatus.NodeExchangeCompleted}");
             });
         }
 

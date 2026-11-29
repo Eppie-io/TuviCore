@@ -41,7 +41,34 @@ namespace Tuvi.Core.Dec.Impl
     /// </summary>
     public static class MailBoxCreator
     {
-        public static IMailBox Create(Account account, IDecStorage storage, IDecStorageClient decClient, IPublicKeyService publicKeyService)
+        public static IDecDeliveryTransport CreateWebDeliveryTransport(Account account, IDecStorage storage, IDecStorageClient decClient, IPublicKeyService publicKeyService)
+        {
+            if (account is null)
+            {
+                throw new ArgumentNullException(nameof(account));
+            }
+
+            if (storage is null)
+            {
+                throw new ArgumentNullException(nameof(storage));
+            }
+
+            if (publicKeyService is null)
+            {
+                throw new ArgumentNullException(nameof(publicKeyService));
+            }
+
+            return new WebDecDeliveryTransport(decClient, async token =>
+                        {
+                            var master = await storage.GetMasterKeyAsync(token).ConfigureAwait(false);
+                            string key = account.Email.IsHybrid
+                                ? publicKeyService.DeriveEncoded(master, account.GetKeyTag())
+                                : publicKeyService.DeriveEncoded(master, account.GetCoinType(), account.DecentralizedAccountIndex, account.GetChannel(), account.GetKeyIndex());
+                            return new MailboxId(key).ToString();
+                        }, key => new MailboxId(key).ToString());
+        }
+
+        public static IMailBox Create(Account account, IDecStorage storage, IDecStorageClient decClient, IPublicKeyService publicKeyService, IDecDeliveryTransport deliveryTransport = null)
         {
             if (account is null)
             {
@@ -55,7 +82,7 @@ namespace Tuvi.Core.Dec.Impl
 
             var protector = new PgpDecProtector(storage, publicKeyService);
 
-            return new DecMailBox(account, storage, decClient, protector, publicKeyService);
+            return new DecMailBox(account, storage, decClient, protector, publicKeyService, deliveryTransport);
         }
     }
 
@@ -66,13 +93,16 @@ namespace Tuvi.Core.Dec.Impl
         public string Nonce { get; set; }
     }
 
-    internal class DecMailBox : IMailBox, IMailBoxMessagesRestorer
+    internal partial class DecMailBox : IMailBox, IMailBoxMessagesRestorer
     {
         private readonly Account AccountSettings;
         private readonly IDecStorageClient DecClient;
         private readonly IDecStorage Storage;
         private readonly IDecProtector Protector;
         private readonly IPublicKeyService PublicKeyService;
+        private readonly IDecDeliveryTransport DeliveryTransport;
+        private readonly SemaphoreSlim _deliveryProcessingGate = new SemaphoreSlim(1, 1);
+        private readonly Func<DateTimeOffset> _utcNow;
 
         public bool HasFolderCounters => false;
 
@@ -80,13 +110,17 @@ namespace Tuvi.Core.Dec.Impl
                            IDecStorage storage,
                            IDecStorageClient decClient,
                            IDecProtector protector,
-                           IPublicKeyService publicKeyService)
+                           IPublicKeyService publicKeyService,
+                           IDecDeliveryTransport deliveryTransport = null,
+                           Func<DateTimeOffset> utcNow = null)
         {
             AccountSettings = accountData ?? throw new ArgumentNullException(nameof(accountData));
             Storage = storage ?? throw new ArgumentNullException(nameof(storage));
             DecClient = decClient ?? throw new ArgumentNullException(nameof(decClient));
             Protector = protector ?? throw new ArgumentNullException(nameof(protector));
             PublicKeyService = publicKeyService ?? throw new ArgumentNullException(nameof(publicKeyService));
+            DeliveryTransport = deliveryTransport ?? MailBoxCreator.CreateWebDeliveryTransport(accountData, storage, decClient, publicKeyService);
+            _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
         }
 
         private static string GetStringHashSha256(string input)
@@ -147,33 +181,65 @@ namespace Tuvi.Core.Dec.Impl
                 throw new ArgumentNullException(nameof(message));
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
+            var allRecipients = message.AllRecipients.ToArray();
+            if (allRecipients.Length == 0 || allRecipients.Any(email => email is null)
+                || (!AccountSettings.Email.IsHybrid && allRecipients.Any(email => !email.IsDecentralized)))
+            {
+                throw new ArgumentException("DEC sending requires supported recipients in To, Cc and Bcc.", nameof(message));
+            }
+            // Resolve every DEC recipient before the first upload. Hybrid SMTP recipients retain their existing route.
+            var recipientKeys = new List<string>();
+            foreach (var email in allRecipients.Where(email => email.IsDecentralized))
+            {
+                string key = await PublicKeyService.GetEncodedByEmailAsync(email, cancellationToken).ConfigureAwait(false);
+                _ = new MailboxId(key);
+                _ = PublicKeyService.Decode(key);
+                recipientKeys.Add(key);
+            }
+            if (recipientKeys.Count == 0)
+            {
+                return;
+            }
+
             message.Date = DateTime.Now;
             var rawMessage = new DecMessageRaw(message, AccountSettings.DisplayEmail);
             var data = JsonConvert.SerializeObject(rawMessage);
             var finalHashBuilder = new StringBuilder();
 
-            foreach (var email in message.AllRecipients.Where(x => x.IsDecentralized))
+            int confirmedRecipients = 0;
+            try
             {
-                string publicKey = await PublicKeyService.GetEncodedByEmailAsync(email, cancellationToken).ConfigureAwait(false);
-
-                // payload
-                var payloadBytes = await Protector.EncryptAsync(publicKey, data, cancellationToken).ConfigureAwait(false);
-                var payloadHash = await DecClient.PutAsync(payloadBytes, cancellationToken).ConfigureAwait(false);
-
-                // envelope
-                var envelope = new DecEnvelope
+                foreach (string publicKey in recipientKeys)
                 {
-                    PayloadHash = payloadHash,
-                    Nonce = CreateEnvelopeNonceBase64()
-                };
-                var envelopeInner = JsonConvert.SerializeObject(envelope);
-                var envelopeBytes = await Protector.EncryptAsync(publicKey, envelopeInner, cancellationToken).ConfigureAwait(false);
-                var envelopeHash = await DecClient.PutAsync(envelopeBytes, cancellationToken).ConfigureAwait(false);
+                    // payload
+                    var payloadBytes = await Protector.EncryptAsync(publicKey, data, cancellationToken).ConfigureAwait(false);
+                    var payloadHash = await DecClient.PutAsync(payloadBytes, cancellationToken).ConfigureAwait(false);
 
-                // send only envelope hash to mailbox
-                var mailboxId = new MailboxId(publicKey);
-                await DecClient.SendAsync(mailboxId.ToString(), envelopeHash, cancellationToken).ConfigureAwait(false);
-                finalHashBuilder.Append(envelopeHash);
+                    // envelope
+                    var envelope = new DecEnvelope
+                    {
+                        PayloadHash = payloadHash,
+                        Nonce = CreateEnvelopeNonceBase64()
+                    };
+                    var envelopeInner = JsonConvert.SerializeObject(envelope);
+                    var envelopeBytes = await Protector.EncryptAsync(publicKey, envelopeInner, cancellationToken).ConfigureAwait(false);
+                    var envelopeHash = await DecClient.PutAsync(envelopeBytes, cancellationToken).ConfigureAwait(false);
+
+                    await DeliveryTransport.SendAsync(publicKey, envelopeHash, cancellationToken).ConfigureAwait(false);
+                    finalHashBuilder.Append(envelopeHash);
+                    confirmedRecipients++;
+                }
+            }
+            catch (DecPublicationException error) when (confirmedRecipients > 0)
+            {
+                throw new DecPublicationException(error.Outcome == DecPublicationOutcome.Unknown ? DecPublicationOutcome.Unknown : DecPublicationOutcome.PartialPublication, confirmedRecipients + error.ConfirmedRecipientCount,
+                    "Some recipient references were already published. " + error.Message, error);
+            }
+            catch (Exception error) when (confirmedRecipients > 0)
+            {
+                throw new DecPublicationException(DecPublicationOutcome.PartialPublication, confirmedRecipients,
+                    "Some recipient references were already published; remaining recipients failed. Do not resend automatically.", error);
             }
 
             message.IsMarkedAsRead = true;
@@ -183,7 +249,16 @@ namespace Tuvi.Core.Dec.Impl
             // In future, keep one Sent item but persist the full list of envelope hashes (delivery details) inside Message/storage
             // and use a stable per-message local id instead of hashing concatenation.
             var finalHash = GetStringHashSha256(finalHashBuilder.ToString());
-            await Storage.AddDecMessageAsync(AccountSettings.Email, new DecMessage(finalHash, message), cancellationToken).ConfigureAwait(false);
+            // All recipient obligations are accepted. Caller cancellation must not omit Sent.
+            try
+            {
+                await Storage.AddDecMessageAsync(AccountSettings.Email, new DecMessage(finalHash, message), CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception error)
+            {
+                throw new DecPublicationException(DecPublicationOutcome.LocalFinalizationFailed, confirmedRecipients,
+                    "Delivery references were published, but saving Sent failed. Do not resend automatically.", error);
+            }
         }
 
         public Task<IList<Folder>> GetFoldersStructureAsync(CancellationToken cancellationToken)
@@ -207,116 +282,15 @@ namespace Tuvi.Core.Dec.Impl
             return new Folder("Inbox", FolderAttributes.Inbox);
         }
 
-        /// <summary>
-        /// Retrieves messages for the given folder.
-        /// </summary>
-        /// <remarks>
-        /// For Inbox, the decentralized transport returns a list of <c>envelopeHash</c> values.
-        /// Each envelope is processed in two steps:
-        /// <list type="number">
-        /// <item>
-        /// <description>
-        /// Download and decrypt the envelope by <c>envelopeHash</c> to extract <c>payloadHash</c>.
-        /// Envelope corruption is tolerated: invalid/undecryptable/unparseable envelopes are skipped and logged.
-        /// </description>
-        /// </item>
-        /// <item>
-        /// <description>
-        /// Download and decrypt the payload by <c>payloadHash</c> to obtain the message and persist it locally.
-        /// Payload failures are not swallowed and will propagate to the caller.
-        /// </description>
-        /// </item>
-        /// </list>
-        /// Received messages are stored locally with <see cref="DecMessage.Hash"/> set to <c>envelopeHash</c>.
-        /// </remarks>
         private async Task<List<Message>> GetMessageListAsync(Folder folder, int count, CancellationToken cancellationToken)
         {
-            var email = AccountSettings.Email;
             if (folder.IsInbox)
             {
-                var mailboxId = await GetMailboxIdAsync(AccountSettings, cancellationToken).ConfigureAwait(false);
-                var list = await ListDecClientsMessagesAsync(mailboxId, cancellationToken).ConfigureAwait(false);
-                var trash = (await GetFoldersStructureAsync(cancellationToken).ConfigureAwait(false)).FirstOrDefault(f => f.IsTrash);
-
-                var tasks = list.Distinct().Select(hash => GetMessageListImplAsync(email, folder, trash, hash, cancellationToken));
-                await Task.WhenAll(tasks).ConfigureAwait(false);
+                await ProcessIncomingAsync(folder, cancellationToken).ConfigureAwait(false);
             }
 
-            var items = await Storage.GetDecMessagesAsync(email, folder, count, cancellationToken).ConfigureAwait(false);
-            return items.ConvertAll(x => x.ToMessage());
-        }
-
-        private async Task<MailboxId> GetMailboxIdAsync(Account accountSettings, CancellationToken cancellationToken)
-        {
-            string publicKey;
-            var masterKey = await Storage.GetMasterKeyAsync(cancellationToken).ConfigureAwait(false);
-
-            if (accountSettings.Email.IsHybrid)
-            {
-                publicKey = PublicKeyService.DeriveEncoded(masterKey, accountSettings.GetKeyTag());
-            }
-            else
-            {
-                publicKey = PublicKeyService.DeriveEncoded(masterKey, accountSettings.GetCoinType(), accountSettings.DecentralizedAccountIndex, accountSettings.GetChannel(), accountSettings.GetKeyIndex());
-            }
-
-            return new MailboxId(publicKey);
-        }
-
-        /// <summary>
-        /// Processes a single inbox item identified by <paramref name="envelopeHash"/>.
-        /// </summary>
-        /// <remarks>
-        /// Envelope issues are treated as non-fatal (logged and skipped). Payload/message issues are treated as fatal
-        /// and are propagated to the caller.
-        /// </remarks>
-        private async Task GetMessageListImplAsync(EmailAddress email, Folder folder, Folder trashFolder, string envelopeHash, CancellationToken cancellationToken)
-        {
-            bool exists = await Storage.IsDecMessageExistsAsync(email, folder.FullName, envelopeHash, cancellationToken).ConfigureAwait(false)
-                         || (trashFolder != null && await Storage.IsDecMessageExistsAsync(email, trashFolder.FullName, envelopeHash, cancellationToken).ConfigureAwait(false));
-
-            if (exists)
-            {
-                return;
-            }
-
-            DecEnvelope envelope;
-
-            try
-            {
-                // resolve envelope -> payload
-                var envelopeBytes = await GetDecClientsMessageAsync(envelopeHash, cancellationToken).ConfigureAwait(false);
-                var envelopeJson = await Protector.DecryptAsync(AccountSettings, envelopeBytes, cancellationToken).ConfigureAwait(false);
-                envelope = JsonConvert.DeserializeObject<DecEnvelope>(envelopeJson);
-
-                if (envelope is null || string.IsNullOrWhiteSpace(envelope.PayloadHash))
-                {
-                    this.Log().LogWarning("DEC envelope is invalid. Account={Account}, EnvelopeHash={EnvelopeHash}", AccountSettings?.Email?.Address, envelopeHash);
-                    return;
-                }
-            }
-            catch (Exception ex) when (!(ex is OperationCanceledException))
-            {
-                this.Log().LogWarning(ex, "Failed to process DEC envelope. Account={Account}, EnvelopeHash={EnvelopeHash}", AccountSettings?.Email?.Address, envelopeHash);
-                return;
-            }
-
-            var payloadBytes = await GetDecClientsMessageAsync(envelope.PayloadHash, cancellationToken).ConfigureAwait(false);
-            var payloadJson = await Protector.DecryptAsync(AccountSettings, payloadBytes, cancellationToken).ConfigureAwait(false);
-            var message = JsonConvert.DeserializeObject<DecMessageRaw>(payloadJson).ToMessage();
-            message.Folder = folder;
-            await Storage.AddDecMessageAsync(email, new DecMessage(envelopeHash, message), cancellationToken).ConfigureAwait(false);
-        }
-
-        private async Task<IReadOnlyList<string>> ListDecClientsMessagesAsync(MailboxId address, CancellationToken cancellationToken)
-        {
-            var res = await DecClient.ListAsync(address.ToString(), cancellationToken).ConfigureAwait(false);
-            return res.ToList();
-        }
-
-        private Task<byte[]> GetDecClientsMessageAsync(string hash, CancellationToken cancellationToken)
-        {
-            return DecClient.GetAsync(hash, cancellationToken);
+            var items = await Storage.GetDecMessagesAsync(AccountSettings.Email, folder, count, cancellationToken).ConfigureAwait(false);
+            return items.ConvertAll(item => item.ToMessage());
         }
 
         public async Task<IReadOnlyList<Message>> GetMessagesAsync(Folder folder, int count, CancellationToken cancellationToken)
@@ -538,6 +512,10 @@ namespace Tuvi.Core.Dec.Impl
             throw new NotSupportedException("DEC protocol does not support folder renaming.");
         }
 
-        public void Dispose() { }
+        public void Dispose()
+        {
+            DeliveryTransport.Dispose();
+            _deliveryProcessingGate.Dispose();
+        }
     }
 }

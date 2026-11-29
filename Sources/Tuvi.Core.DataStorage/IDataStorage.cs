@@ -25,7 +25,7 @@ using TuviPgpLib;
 
 namespace Tuvi.Core.DataStorage
 {
-    public interface IDataStorage : IPasswordProtectedStorage, IKeyStorage, IDecStorage, IAIAgentsStorage, IDisposable
+    public interface IDataStorage : IDecDeliveryStorage, IPasswordProtectedStorage, IKeyStorage, IDecStorage, IAIAgentsStorage, IDisposable
     {
         event EventHandler<ContactAddedEventArgs> ContactAdded;
         event EventHandler<ContactChangedEventArgs> ContactChanged;

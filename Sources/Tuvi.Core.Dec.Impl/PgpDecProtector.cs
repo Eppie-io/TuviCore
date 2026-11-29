@@ -17,6 +17,7 @@
 // ---------------------------------------------------------------------------- //
 
 using System;
+using System.Security.Cryptography;
 using System.Collections.Generic;
 using System.Diagnostics.Contracts;
 using System.IO;
@@ -27,7 +28,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using KeyDerivation.Keys;
 using MimeKit;
+using MimeKit.Cryptography;
 using Org.BouncyCastle.Bcpg.OpenPgp;
+using Org.BouncyCastle.Crypto;
 using Org.BouncyCastle.Crypto.Parameters;
 using Tuvi.Core.Entities;
 using Tuvi.Core.Utils;
@@ -125,11 +128,32 @@ namespace Tuvi.Core.Dec.Impl
 
             pgpContext.GeneratePgpKeysByTag(masterKey, identity, tag);
 
+            return DecryptObject(pgpContext, data, cancellationToken);
+        }
+
+        private static string DecryptObject(TuviPgpContext pgpContext, byte[] data, CancellationToken cancellationToken)
+        {
+            pgpContext.AutoKeyRetrieve = false;
             using (var encryptedData = new MemoryStream(data))
-            using (var decryptedData = new MemoryStream(data.Length))
             {
-                pgpContext.DecryptTo(encryptedData, decryptedData, cancellationToken);
-                return Encoding.UTF8.GetString(decryptedData.ToArray());
+                using (var decryptedData = new MemoryStream(data.Length))
+                {
+                    try
+                    {
+                        pgpContext.DecryptTo(encryptedData, decryptedData, cancellationToken);
+                        return Encoding.UTF8.GetString(decryptedData.ToArray());
+                    }
+                    catch (Exception ex) when (ex is PgpException
+                        || ex is PrivateKeyNotFoundException
+                        || ex is IOException
+                        || ex is FormatException
+                        || ex is ArgumentException
+                        || ex is InvalidCipherTextException
+                        || ex is CryptographicException)
+                    {
+                        throw new DecObjectDecryptionException("The DEC object could not be decrypted.", ex);
+                    }
+                }
             }
         }
 
@@ -142,12 +166,7 @@ namespace Tuvi.Core.Dec.Impl
 
             pgpContext.GeneratePgpKeysByBip44(masterKey, identity, network.GetCoinType(), account, network.GetChannel(), network.GetKeyIndex());
 
-            using (var encryptedData = new MemoryStream(data))
-            using (var decryptedData = new MemoryStream(data.Length))
-            {
-                pgpContext.DecryptTo(encryptedData, decryptedData, cancellationToken);
-                return Encoding.UTF8.GetString(decryptedData.ToArray());
-            }
+            return DecryptObject(pgpContext, data, cancellationToken);
         }
     }
 }

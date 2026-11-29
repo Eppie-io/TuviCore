@@ -40,7 +40,7 @@ namespace Tuvi.Core.Impl
 {
 
 
-    public sealed class TuviMail : ITuviMail, IDisposable
+    public sealed partial class TuviMail : ITuviMail, IDisposable
     {
         private volatile bool _isDisposed;
         private readonly object _lifecycleLock = new object();
@@ -183,7 +183,7 @@ namespace Tuvi.Core.Impl
             ImplementationDetailsProvider implementationDetailsProvider,
             IDecStorageClient decStorageClient)
             : this(mailBoxFactory, mailServerTester, dataStorage, securityManager, backupManager, credentialsManager,
-                  implementationDetailsProvider, decStorageClient, (action, interval) => new SchedulerWithTimer(action, interval))
+                  implementationDetailsProvider, decStorageClient, (IDecDeliveryTransportFactory)null)
         {
         }
 
@@ -196,7 +196,23 @@ namespace Tuvi.Core.Impl
             ICredentialsManager credentialsManager,
             ImplementationDetailsProvider implementationDetailsProvider,
             IDecStorageClient decStorageClient,
-            Func<Func<CancellationToken, Task>, double, SchedulerWithTimer> schedulerFactory)
+            IDecDeliveryTransportFactory deliveryTransportFactory)
+            : this(mailBoxFactory, mailServerTester, dataStorage, securityManager, backupManager, credentialsManager,
+                  implementationDetailsProvider, decStorageClient, (action, interval) => new SchedulerWithTimer(action, interval), deliveryTransportFactory)
+        {
+        }
+
+        internal TuviMail(
+            IMailBoxFactory mailBoxFactory,
+            IMailServerTester mailServerTester,
+            IDataStorage dataStorage,
+            ISecurityManager securityManager,
+            IBackupManager backupManager,
+            ICredentialsManager credentialsManager,
+            ImplementationDetailsProvider implementationDetailsProvider,
+            IDecStorageClient decStorageClient,
+            Func<Func<CancellationToken, Task>, double, SchedulerWithTimer> schedulerFactory,
+            IDecDeliveryTransportFactory deliveryTransportFactory = null)
         {
             if (mailBoxFactory is null)
             {
@@ -243,6 +259,7 @@ namespace Tuvi.Core.Impl
             BackupManager = backupManager;
             _credentialsManager = credentialsManager;
             DecStorageClient = decStorageClient;
+            DeliveryTransportFactory = deliveryTransportFactory;
             _schedulerFactory = schedulerFactory ?? throw new ArgumentNullException(nameof(schedulerFactory));
 
             BackupManager.AccountRestoredAsync += RestoreAccountFromBackupAsync;
@@ -336,6 +353,8 @@ namespace Tuvi.Core.Impl
                 CheckDisposed();
                 return false;
             }
+            CheckDisposed();
+            await (DeliveryTransportFactory?.StartAsync(cancellationToken) ?? Task.CompletedTask).ConfigureAwait(false);
             await InitializeAndStartAllAccountSchedulersAsync(cancellationToken).ConfigureAwait(false);
             CheckDisposed();
             return true;
@@ -1507,7 +1526,14 @@ namespace Tuvi.Core.Impl
                     }
                     finally
                     {
-                        await Task.WhenAll(deletion.Services.Select(RetireAccountServiceAsync)).ConfigureAwait(false);
+                        try
+                        {
+                            await (DeliveryTransportFactory?.CloseAccountAsync(deletion.Account, CancellationToken.None) ?? Task.CompletedTask).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            await Task.WhenAll(deletion.Services.Select(RetireAccountServiceAsync)).ConfigureAwait(false);
+                        }
                     }
                     try
                     {
@@ -2097,7 +2123,7 @@ namespace Tuvi.Core.Impl
                 .Concat(_accountDeletions.Values.Select(x => x.Completion.Task)).ToArray();
         }
 
-        private async Task CompleteAccountWorkAsync(SchedulerStop[] stops, Task[] operations, List<Exception> failures)
+        private async Task<bool> CompleteAccountWorkAsync(SchedulerStop[] stops, Task[] operations, List<Exception> failures)
         {
             try
             {
@@ -2110,9 +2136,11 @@ namespace Tuvi.Core.Impl
                 failures.Add(ex);
             }
             await Task.WhenAll(operations).ConfigureAwait(false);
+            Task closingServices = CloseAccountServicesAsync();
+            bool deliveryDrained = await TryStopDeliveryAsync(failures).ConfigureAwait(false);
             try
             {
-                await CloseAccountServicesAsync().ConfigureAwait(false);
+                await closingServices.ConfigureAwait(false);
             }
 #pragma warning disable CA1031 // Every mailbox must finish before storage and credentials close.
             catch (Exception ex)
@@ -2120,6 +2148,7 @@ namespace Tuvi.Core.Impl
             {
                 failures.Add(ex);
             }
+            return deliveryDrained;
         }
 
         private async Task CompleteDisposeAsync(Task reset, SchedulerStop[] stops, Task[] operations, TaskCompletionSource<bool> completion)
@@ -2138,9 +2167,12 @@ namespace Tuvi.Core.Impl
                 }
 #pragma warning restore CA1031
             }
-            await CompleteAccountWorkAsync(stops, operations, failures).ConfigureAwait(false);
-            TryCleanup(_credentialsManager.Dispose, failures);
-            TryCleanup(DataStorage.Dispose, failures);
+            bool deliveryDrained = await CompleteAccountWorkAsync(stops, operations, failures).ConfigureAwait(false);
+            if (deliveryDrained)
+            {
+                TryCleanup(_credentialsManager.Dispose, failures);
+                TryCleanup(DataStorage.Dispose, failures);
+            }
             var failure = GetFailure(failures);
             if (failure == null)
             {

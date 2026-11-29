@@ -16,6 +16,7 @@
 //                                                                              //
 // ---------------------------------------------------------------------------- //
 
+using System;
 using Microsoft.Extensions.Logging;
 using Tuvi.Core;
 using Tuvi.Core.Backup;
@@ -39,6 +40,8 @@ namespace ComponentBuilder
 {
     public static class Components
     {
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA2000:Dispose objects before losing scope", Justification = "Delivery ownership transfers to TuviMail; construction failure disposes the factory before shared storage.")]
+        [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1031:Do not catch general exception types", Justification = "Construction cleanup preserves shared keys if delivery shutdown fails.")]
         public static ITuviMail CreateTuviMailCore(string filePath, ImplementationDetailsProvider implementationDetailsProvider, ITokenRefresher tokenRefresher, ProtonConfiguration protonConfiguration, ILoggerFactory loggerFactory = null)
         {
             if (loggerFactory != null)
@@ -47,24 +50,54 @@ namespace ComponentBuilder
             }
 
             var dataStorage = GetDataStorage(filePath);
-            var decClient = GetDecClient();
-            var publicKeyService = GetPublicKeyService(decClient);
-            var securityManager = GetSecurityManager(dataStorage, decClient, publicKeyService);
-            var backupProtector = securityManager.GetBackupProtector();
-            var backupManager = GetBackupManager(dataStorage, backupProtector, new JsonUtf8SerializationFactory(backupProtector), securityManager);
-            var credentialsManager = GetCredentialsManager(dataStorage, tokenRefresher);
-            var protonMailBoxFactory = GetProtonMailBoxFactory(protonConfiguration);
-            var mailBoxFactory = GetMailBoxFactory(dataStorage, credentialsManager, decClient, publicKeyService, protonMailBoxFactory);
-            var mailServerTester = GetMailServerTester();
+            ICredentialsManager credentialsManager = null;
+            IDecDeliveryTransportFactory deliveryTransport = null;
+            try
+            {
+                var decClient = GetDecClient();
+                var publicKeyService = GetPublicKeyService(decClient);
+                var securityManager = GetSecurityManager(dataStorage, decClient, publicKeyService);
+                var backupProtector = securityManager.GetBackupProtector();
+                var backupManager = GetBackupManager(dataStorage, backupProtector, new JsonUtf8SerializationFactory(backupProtector), securityManager);
+                credentialsManager = GetCredentialsManager(dataStorage, tokenRefresher);
+                var protonMailBoxFactory = GetProtonMailBoxFactory(protonConfiguration);
+                deliveryTransport = GetDeliveryTransportFactory(dataStorage, decClient, publicKeyService);
+                var mailBoxFactory = GetMailBoxFactory(dataStorage, credentialsManager, decClient, publicKeyService, protonMailBoxFactory, deliveryTransport);
+                var mailServerTester = GetMailServerTester();
 
-            return TuviCoreCreator.CreateTuviMailCore(mailBoxFactory,
-                                                      mailServerTester,
-                                                      dataStorage,
-                                                      securityManager,
-                                                      backupManager,
-                                                      credentialsManager,
-                                                      implementationDetailsProvider,
-                                                      decClient);
+                return TuviCoreCreator.CreateTuviMailCore(mailBoxFactory,
+                                                          mailServerTester,
+                                                          dataStorage,
+                                                          securityManager,
+                                                          backupManager,
+                                                          credentialsManager,
+                                                          implementationDetailsProvider,
+                                                          decClient,
+                                                          deliveryTransport);
+            }
+            catch (Exception constructionFailure)
+            {
+                try
+                {
+                    deliveryTransport?.Dispose();
+                }
+                catch (Exception shutdownFailure)
+                {
+                    throw new AggregateException("Core construction and delivery shutdown failed.", constructionFailure, shutdownFailure);
+                }
+                credentialsManager?.Dispose();
+                dataStorage.Dispose();
+                throw;
+            }
+        }
+
+        private static IDecDeliveryTransportFactory GetDeliveryTransportFactory(IDataStorage storage, IDecStorageClient client, IPublicKeyService keys)
+        {
+#if NET10_0_OR_GREATER
+            return new Tuvi.Core.Dec.Sbbs.Impl.SbbsDeliveryTransportFactory(Tuvi.Core.Dec.Sbbs.Impl.SbbsDefaults.Create(), storage, keys, client);
+#else
+            return null;
+#endif
         }
 
         private static IDecStorageClient GetDecClient()
@@ -109,9 +142,9 @@ namespace ComponentBuilder
             internal static readonly System.Net.Http.HttpClient Instance = new System.Net.Http.HttpClient();
         }
 
-        private static IMailBoxFactory GetMailBoxFactory(IDataStorage dataStorage, ICredentialsManager credentialsManager, IDecStorageClient decClient, IPublicKeyService publicKeyService, IProtonMailBoxFactory protonMailBoxFactory)
+        private static IMailBoxFactory GetMailBoxFactory(IDataStorage dataStorage, ICredentialsManager credentialsManager, IDecStorageClient decClient, IPublicKeyService publicKeyService, IProtonMailBoxFactory protonMailBoxFactory, IDecDeliveryTransportFactory deliveryTransport)
         {
-            return new Tuvi.MailBoxFactory(dataStorage, credentialsManager, decClient, publicKeyService, protonMailBoxFactory);
+            return new Tuvi.MailBoxFactory(dataStorage, credentialsManager, decClient, publicKeyService, protonMailBoxFactory, deliveryTransport);
         }
 
         private static IMailServerTester GetMailServerTester()
