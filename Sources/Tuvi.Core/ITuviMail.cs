@@ -26,6 +26,20 @@ using Tuvi.Core.Utils;
 
 namespace Tuvi.Core
 {
+    /// <summary>
+    /// Provides mail operations and owns the resources used by the core.
+    /// </summary>
+    /// <remarks>
+    /// Dispose waits for scheduled checks and cleanup; repeated calls share the result.
+    /// Accepted deletions finish before credentials and storage close. Dispose also waits for
+    /// an accepted reset, whose errors remain on the reset task.
+    /// Dispose this core before creating another owner of the same database, even after failed reset.
+    /// Active checks, service operations, their handlers and synchronous cancellation callbacks must forward
+    /// initialization, deletion, reset and disposal requests to the owner and return.
+    /// Direct calls throw InvalidOperationException, including during shutdown. An active deletion
+    /// cannot wait for its own shutdown.
+    /// New profile-service requests throw ObjectDisposedException after shutdown; issued references are not revoked.
+    /// </remarks>
     public interface ITuviMail : IDisposable
     {
         ISecurityManager GetSecurityManager();
@@ -49,25 +63,34 @@ namespace Tuvi.Core
         event EventHandler<ContactAddedEventArgs> ContactAdded;
         event EventHandler<ContactChangedEventArgs> ContactChanged;
         event EventHandler<ContactDeletedEventArgs> ContactDeleted;
-        event EventHandler<EventArgs> WipeAllDataNeeded;
 
         Task TestMailServerAsync(string serverAddress, int serverPort, MailProtocol protocol, ICredentialsProvider credentialsProvider, CancellationToken cancellationToken = default);
 
-        /// <summary>
-        /// Check application password and initialize application.
-        /// </summary>
+        /// <summary>Validate the password and initialize mail synchronization.</summary>
         /// <returns>True if password was accepted.</returns>
+        /// <remarks>
+        /// Registers checks from saved accounts; each check obtains its mailbox when it runs.
+        /// Mailbox failures are reported through ExceptionOccurred and can be retried by later checks.
+        /// A closed core rejects initialization; stop failures propagate and outdated account lists are reloaded.
+        /// </remarks>
+        /// <exception cref="InvalidOperationException">Called from this core's active check, service operation, message handler or cancellation callback.</exception>
         Task<bool> InitializeApplicationAsync(string password, CancellationToken cancellationToken = default);
 
-        /// <summary>
-        /// Let to check if application is started first time and has never been initialized previously.
-        /// </summary>
+        /// <summary>Check whether the application has never been initialized.</summary>
         Task<bool> IsFirstApplicationStartAsync(CancellationToken cancellationToken = default);
 
-        /// <summary>
-        /// Reset application and erase all its data.
-        /// </summary>
+        /// <summary>Erase application data and permanently close this core.</summary>
+        /// <remarks>
+        /// The first accepted call blocks new profile work, stops owned checks and resets data once.
+        /// Concurrent and later calls share its final result, including failure, without retry.
+        /// Errors stopping checks or closing mailboxes prevent reset; earlier replacement errors remain in the log.
+        /// Dispose this core before recreating core,
+        /// storage and security manager instances. If disposal starts first, reset is rejected
+        /// and the file is preserved. New contact notifications stop; admitted callbacks are not awaited.
+        /// </remarks>
         /// <exception cref="DataBaseException" />
+        /// <exception cref="InvalidOperationException">Called from this core's check or cancellation callback.</exception>
+        /// <exception cref="ObjectDisposedException">Ordinary disposal was accepted before reset.</exception>
         Task ResetApplicationAsync();
 
         /// <summary>
@@ -80,9 +103,46 @@ namespace Tuvi.Core
         Task<List<Account>> GetAccountsAsync(CancellationToken cancellationToken = default);
         Task<IReadOnlyList<CompositeAccount>> GetCompositeAccountsAsync(CancellationToken cancellationToken = default);
         Task<IAccountService> GetAccountServiceAsync(EmailAddress email, CancellationToken cancellationToken = default);
+        /// <summary>Add an account and register its synchronization.</summary>
+        /// <remarks>
+        /// Cancellation applies through the storage write. Before AccountAdded, keys and authorization are ready,
+        /// the temporary mailbox is closed and synchronization is registered, regardless of late cancellation.
+        /// Checks or service commands create the working mailbox.
+        /// Setup and notification failures still propagate.
+        /// </remarks>
+        /// <exception cref="InvalidOperationException">Another addition, restoration or deletion owns this address.</exception>
         Task AddAccountAsync(Account account, CancellationToken cancellationToken = default);
+        /// <summary>Stop synchronization and delete the account and its folders.</summary>
+        /// <remarks>
+        /// Cancellation is observed before stopping synchronization; accepted deletion runs without caller cancellation.
+        /// The first accepted deletion owns the saved record until completion. A concurrent call,
+        /// including notification reentry, is rejected. Conflicting additions/restorations are rejected.
+        /// Service calls finish before the account and its ordinary and decentralized history are deleted atomically.
+        /// A transaction failure preserves keys and attempts recovery of previously requested synchronization;
+        /// the original error propagates even if recovery fails. Recovered checks create their mailbox when they run.
+        /// After commit, cache/key cleanup and
+        /// AccountDeleted still run if a contact notification fails. External shutdown waits for
+        /// accepted deletion and recovery; its callbacks must request shutdown through the owner and return.
+        /// </remarks>
+        /// <exception cref="InvalidOperationException">Called from this core's check, service operation or cancellation callback, or the address is being added, restored or deleted.</exception>
+        /// <exception cref="AccountIsNotExistInDatabaseException">The expected account record has been removed or replaced.</exception>
         Task DeleteAccountAsync(Account account, CancellationToken cancellationToken = default);
-        Task UpdateAccountAsync(Account account, CancellationToken cancellationToken = default);
+        /// <summary>Update account settings and synchronization before notifying AccountUpdated.</summary>
+        /// <remarks>
+        /// Preparation and the storage write observe cancellation. After success, service/cache,
+        /// scheduler setup and AccountUpdated finish without caller cancellation; failures still propagate.
+        /// PreserveCurrent retains saved OAuth authorization and rejects an entire Basic request for an OAuth account.
+        /// AcceptNewLogin requires a positive saved ID and complete OAuth data; the latest token and settings commit together.
+        /// Incoming source changes block admission and wait for previous checks and service calls.
+        /// Other calls wait and reload saved state.
+        /// Failure before the write preserves the scheduler registration. The next check or service request
+        /// uses the saved settings.
+        /// Active checks, service operations and callbacks must forward source-change requests to the owner and return.
+        /// </remarks>
+        /// <exception cref="ArgumentException">AcceptNewLogin has no positive saved ID or complete OAuth data,
+        /// or account contains Basic credentials while the saved account uses OAuth with PreserveCurrent.</exception>
+        /// <exception cref="InvalidOperationException">Deletion owns this address, or the caller would wait for its own account operation or source transition.</exception>
+        Task UpdateAccountAsync(Account account, OAuthUpdateMode oauthMode, CancellationToken cancellationToken = default);
         Task CreateHybridAccountAsync(Account account, CancellationToken cancellationToken = default);
 
         Task CheckForNewMessagesInFolderAsync(CompositeFolder folder, CancellationToken cancellationToken = default);
@@ -107,11 +167,7 @@ namespace Tuvi.Core
 
         Task<int> GetUnreadCountForAllAccountsInboxAsync(CancellationToken cancellationToken = default);
 
-        /// <summary>
-        /// Get number of unread stored messages for each email the list of <paramref name="contacts"/>.
-        /// </summary>
-        /// <param name="contacts"></param>
-        /// <returns>Dictionary where the key is contact email an the value in the number of the stored unread messages</returns>/>
+        /// <summary>Get unread stored-message counts by contact email.</summary>
         Task<IReadOnlyDictionary<EmailAddress, int>> GetUnreadMessagesCountByContactAsync(CancellationToken cancellationToken = default);
 
         Task DeleteMessagesAsync(IReadOnlyList<Message> messages, CancellationToken cancellationToken = default);
