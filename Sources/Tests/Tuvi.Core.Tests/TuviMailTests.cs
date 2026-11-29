@@ -109,6 +109,7 @@ namespace Tuvi.Core.Tests
             var account = TestAccountInfo.GetAccount();
             var folderStructureList = new List<Folder> { new Folder("inbox", FolderAttributes.Inbox), new Folder("spam", FolderAttributes.Junk) };
             dataStorageMock.Setup(a => a.AddAccountAsync(account, It.IsAny<CancellationToken>()));
+            dataStorageMock.Setup(a => a.GetAccountAsync(account.Email, It.IsAny<CancellationToken>())).ReturnsAsync(account);
             dataStorageMock.Setup(a => a.ExistsAccountWithEmailAddressAsync(account.Email, It.IsAny<CancellationToken>())).ReturnsAsync(false);
             dataStorageMock.Setup(a => a.GetMasterKeyAsync(It.IsAny<CancellationToken>())).ReturnsAsync(EncryptionTestsData.MasterKey);
             mailBoxFactoryMock.Setup(a => a.CreateMailBox(account)).Returns(mailBoxMock.Object);

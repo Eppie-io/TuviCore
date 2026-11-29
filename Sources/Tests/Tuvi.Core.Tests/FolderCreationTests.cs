@@ -47,6 +47,7 @@ namespace Tuvi.Core.Tests
         {
             // Arrange
             var accountsList = new List<Account>() { TestAccountInfo.GetAccount() };
+            accountsList[0].Id = 1;
             var securityManagerMock = InitMockSecurityManager();
             var mailBoxFactoryMock = new Mock<IMailBoxFactory>();
             var mailServerTesterMock = new Mock<IMailServerTester>();
@@ -180,6 +181,7 @@ namespace Tuvi.Core.Tests
         {
             // Arrange
             var accountsList = new List<Account>() { TestAccountInfo.GetAccount() };
+            accountsList[0].Id = 1;
             var securityManagerMock = InitMockSecurityManager();
             var mailBoxFactoryMock = new Mock<IMailBoxFactory>();
             var mailServerTesterMock = new Mock<IMailServerTester>();
