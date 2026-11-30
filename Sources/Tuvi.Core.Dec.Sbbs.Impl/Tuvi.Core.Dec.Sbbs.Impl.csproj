@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="System.Security.Cryptography.Pkcs" />
+    <ProjectReference Include="../Tuvi.Core.Dec/Tuvi.Core.Dec.csproj" />
+    <ProjectReference Include="../Tuvi.Core.Dec.Impl/Tuvi.Core.Dec.Impl.csproj" />
+    <ProjectReference Include="../Tuvi.Core.DataStorage/Tuvi.Core.DataStorage.csproj" />
+    <ProjectReference Include="../Tuvi.Core.Impl/Tuvi.Core.Impl.csproj" />
+    <ProjectReference Include="../../gitmodules/TuviSBBS/src/Tuvi.SBBS.Client/Tuvi.SBBS.Client.csproj" />
+  </ItemGroup>
+</Project>

@@ -158,11 +158,11 @@ namespace Tuvi.Core.Mail.Impl
 
             try
             {
-                await serviceSemaphore.WaitAsync(IsHighPriority, cancellationToken).ConfigureAwait(true);
+                await serviceSemaphore.WaitAsync(IsHighPriority, cancellationToken).ConfigureAwait(false);
                 try
                 {
-                    await PrepareAsync(cancellationToken).ConfigureAwait(true);
-                    var res = await ExecuteAsync(cancellationToken).ConfigureAwait(true);
+                    await PrepareAsync(cancellationToken).ConfigureAwait(false);
+                    var res = await ExecuteAsync(cancellationToken).ConfigureAwait(false);
                     if (!String.IsNullOrEmpty(requestUniqueeID))
                     {
                         // delete first, don't move to to finally

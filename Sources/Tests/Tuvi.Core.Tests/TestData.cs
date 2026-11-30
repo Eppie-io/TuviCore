@@ -112,6 +112,14 @@ namespace Tuvi.Core.Tests
     {
         public static TuviMail CreateCore(IDataStorage dataStorage, IMailBox externalMailBox = null, IMessageProtector externalProtector = null)
         {
+            return CreateCore(dataStorage, externalMailBox, externalProtector, null);
+        }
+
+        internal static TuviMail CreateCore(IDataStorage dataStorage, IMailBox externalMailBox,
+            IMessageProtector externalProtector, Func<Func<CancellationToken, Task>, double, SchedulerWithTimer> schedulerFactory,
+            IBackupManager externalBackupManager = null, IMailBoxFactory externalMailBoxFactory = null,
+            ICredentialsManager externalCredentialsManager = null)
+        {
             var mailBox = GetMailBox(externalMailBox);
             var mailBoxFactory = new Mock<IMailBoxFactory>();
             var mailMailTester = new Mock<IMailServerTester>();
@@ -119,20 +127,21 @@ namespace Tuvi.Core.Tests
                           .Returns(mailBox);
             var securityManager = new Mock<ISecurityManager>();
             securityManager.Setup(x => x.GetMessageProtector()).Returns(GetMessageProtector(externalProtector));
-            var backupManager = new Mock<IBackupManager>();
+            var backupManager = externalBackupManager ?? new Mock<IBackupManager>().Object;
             var credentialsManager = new Mock<ICredentialsManager>();
             credentialsManager.Setup(x => x.CreateCredentialsProvider(It.IsAny<Account>()))
                               .Returns(new Mock<ICredentialsProvider>().Object);
             var decStorageClient = new Mock<IDecStorageClient>();
 
-            return new TuviMail(mailBoxFactory.Object,
+            return new TuviMail(externalMailBoxFactory ?? mailBoxFactory.Object,
                                 mailMailTester.Object,
                                 dataStorage,
                                 securityManager.Object,
-                                backupManager.Object,
-                                credentialsManager.Object,
+                                backupManager,
+                                externalCredentialsManager ?? credentialsManager.Object,
                                 new ImplementationDetailsProvider("Test seed", "Test.Package", "backup@test"),
-                                decStorageClient.Object);
+                                decStorageClient.Object,
+                                schedulerFactory ?? ((action, interval) => new SchedulerWithTimer(action, interval)));
 
             IMailBox GetMailBox(IMailBox external)
             {

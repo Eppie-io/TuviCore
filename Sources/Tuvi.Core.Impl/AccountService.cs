@@ -69,7 +69,19 @@ namespace Tuvi.Core.Impl
             {
                 throw new ArgumentNullException(nameof(message));
             }
+            if (message.Id > 0)
+            {
+                CheckFolderOwner(message.Folder);
+            }
+            await SendMessageTransportAsync(message, encrypt, sign, cancellationToken).ConfigureAwait(false);
+            if (message.Id > 0)
+            {
+                await PermanentDeleteMessageAsync(message, CancellationToken.None).ConfigureAwait(false);
+            }
+        }
 
+        internal async Task SendMessageTransportAsync(Message message, bool encrypt, bool sign, CancellationToken cancellationToken)
+        {
             var messageCopy = message.ShallowCopy();
             if (encrypt && sign)
             {
@@ -86,8 +98,6 @@ namespace Tuvi.Core.Impl
 
             messageCopy.Folder = Account.SentFolder;
             await MailBox.SendMessageAsync(messageCopy, cancellationToken).ConfigureAwait(false);
-            // Here we intentionally delete original message
-            await PermanentDeleteMessageAsync(message, cancellationToken).ConfigureAwait(false);
         }
 
         public Task MarkMessageAsReadAsync(Message message, CancellationToken cancellationToken = default)
@@ -116,6 +126,8 @@ namespace Tuvi.Core.Impl
             {
                 throw new ArgumentNullException(nameof(messages));
             }
+            messages = messages.ToList();
+            CheckMessageOwners(messages);
             foreach (var message in messages)
             {
                 message.IsMarkedAsRead = isRead;
@@ -176,6 +188,8 @@ namespace Tuvi.Core.Impl
             {
                 throw new ArgumentNullException(nameof(messages));
             }
+            messages = messages.ToList();
+            CheckMessageOwners(messages);
             foreach (var message in messages)
             {
                 message.IsFlagged = isFlagged;
@@ -339,6 +353,10 @@ namespace Tuvi.Core.Impl
             {
                 throw new ArgumentNullException(nameof(folder));
             }
+            if (messages is null)
+            {
+                throw new ArgumentNullException(nameof(messages));
+            }
 
             return DoDeleteMessagesAsync(folder, messages, false, cancellationToken);
         }
@@ -354,6 +372,10 @@ namespace Tuvi.Core.Impl
             {
                 throw new ArgumentNullException(nameof(targetFolder));
             }
+            if (messages is null)
+            {
+                throw new ArgumentNullException(nameof(messages));
+            }
 
             var uids = messages.Select(x => x.Id).Where(x => x > 0).ToList();
             if (uids.Count == 0)
@@ -362,6 +384,9 @@ namespace Tuvi.Core.Impl
                 return;
             }
 
+            CheckFolderOwner(folder);
+            CheckFolderOwner(targetFolder);
+            CheckMessageOwners(messages);
             var remoteTask = MailBox.MoveMessagesAsync(uids, folder, targetFolder, cancellationToken);
             var localTask = DeleteLocalMessagesAsync(folder, uids, updateUnreadAndTotal: true, cancellationToken);
             await Task.WhenAll(localTask, remoteTask).ConfigureAwait(false);
@@ -389,6 +414,8 @@ namespace Tuvi.Core.Impl
                 throw new ArgumentNullException(nameof(folder));
             }
 
+            CheckFolderOwner(folder);
+
             if (folder.IsInbox || folder.IsSent || folder.IsTrash || folder.IsDraft || folder.IsJunk || folder.IsImportant || folder.IsAll)
             {
                 throw new InvalidOperationException($"Cannot delete special folder: {folder.FullName}");
@@ -396,7 +423,7 @@ namespace Tuvi.Core.Impl
 
             await MailBox.DeleteFolderAsync(folder, cancellationToken).ConfigureAwait(false);
 
-            await DataStorage.DeleteFolderAsync(Account.Email, folder.FullName, cancellationToken).ConfigureAwait(false);
+            await DataStorage.DeleteFolderAsync(Account, folder.FullName, cancellationToken).ConfigureAwait(false);
 
             await UpdateFolderStructureAsync(cancellationToken).ConfigureAwait(false);
         }
@@ -412,6 +439,8 @@ namespace Tuvi.Core.Impl
             {
                 throw new ArgumentException("Folder name cannot be empty", nameof(newName));
             }
+
+            CheckFolderOwner(folder);
 
             if (folder.IsInbox || folder.IsSent || folder.IsTrash || folder.IsDraft || folder.IsJunk || folder.IsImportant || folder.IsAll)
             {
@@ -431,6 +460,25 @@ namespace Tuvi.Core.Impl
             await UpdateFolderStructureAsync(cancellationToken).ConfigureAwait(false);
 
             return renamedFolder;
+        }
+
+        private void CheckFolderOwner(Folder folder)
+        {
+            if (folder == null || Account.Id <= 0 || folder.AccountId <= 0 || folder.AccountId != Account.Id)
+            {
+                throw new AccountIsNotExistInDatabaseException();
+            }
+        }
+
+        private void CheckMessageOwners(IEnumerable<Message> messages)
+        {
+            foreach (var message in messages)
+            {
+                if (message.Id > 0)
+                {
+                    CheckFolderOwner(message.Folder);
+                }
+            }
         }
 
         public Task PermanentDeleteMessageAsync(Message message, CancellationToken cancellationToken)
@@ -457,6 +505,8 @@ namespace Tuvi.Core.Impl
                 return;
             }
 
+            CheckFolderOwner(folder);
+            CheckMessageOwners(messages);
             var remoteTask = MailBox.DeleteMessagesAsync(uids, folder, permanentDelete, cancellationToken);
             var localTask = DeleteLocalMessagesAsync(folder, uids, updateUnreadAndTotal: true, cancellationToken);
             await Task.WhenAll(localTask, remoteTask).ConfigureAwait(false);
@@ -520,6 +570,7 @@ namespace Tuvi.Core.Impl
         {
             Debug.Assert(message != null);
             Debug.Assert(message.Id == id);
+            CheckFolderOwner(message.Folder);
             var newMessage = await MailBox.ReplaceDraftMessageAsync(id, message, cancellationToken).ConfigureAwait(false);
             var existingMessage = await DataStorage.GetMessageAsync(Account.Email, message.Folder.FullName, id, false, cancellationToken).ConfigureAwait(false);
             newMessage.Pk = existingMessage.Pk;

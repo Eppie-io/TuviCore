@@ -132,12 +132,13 @@ namespace Tuvi.Core.Entities
         {
             return obj is ProtonAuthData other &&
                 IsSame(RefreshToken, other.RefreshToken) &&
-                IsSame(UserId, other.UserId);
+                IsSame(UserId, other.UserId) &&
+                IsSame(SaltedPassword, other.SaltedPassword);
         }
 
         public override int GetHashCode()
         {
-            return (UserId, RefreshToken).GetHashCode();
+            return (UserId, RefreshToken, SaltedPassword).GetHashCode();
         }
     }
 }

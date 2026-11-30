@@ -16,7 +16,24 @@
 //                                                                              //
 // ---------------------------------------------------------------------------- //
 
-using System.Runtime.CompilerServices;
+using System;
 
-[assembly: InternalsVisibleTo("SecurityManagement.Test")]
-[assembly: InternalsVisibleTo("Tuvi.Core.Mail.Impl.Tests")]
+namespace Tuvi.Core.Dec
+{
+    /// <summary>Delivery has joined every operation. Cleanup errors remain observable,
+    /// but Core may safely finish closing its borrowed storage and keys.</summary>
+    public sealed class DecDeliveryShutdownException : Exception
+    {
+        public DecDeliveryShutdownException()
+        {
+        }
+
+        public DecDeliveryShutdownException(string message) : base(message)
+        {
+        }
+
+        public DecDeliveryShutdownException(string message, Exception innerException) : base(message, innerException)
+        {
+        }
+    }
+}
