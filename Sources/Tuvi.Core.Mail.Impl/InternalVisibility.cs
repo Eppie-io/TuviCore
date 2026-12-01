@@ -18,5 +18,5 @@
 
 using System.Runtime.CompilerServices;
 
-[assembly: InternalsVisibleTo("SecurityManagement.Test")]
 [assembly: InternalsVisibleTo("Tuvi.Core.Mail.Impl.Tests")]
+[assembly: InternalsVisibleTo("Tuvi.Core.Tests")]

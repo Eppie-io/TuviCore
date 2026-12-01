@@ -21,6 +21,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -37,43 +38,124 @@ using Tuvi.Core.Web.BackupService.Client;
 
 namespace Tuvi.Core.Impl
 {
-    static class ConcurrentDictionaryExtension
-    {
-        public static TValue AddOrReplace<TKey, TValue>(this ConcurrentDictionary<TKey, TValue> dictionary, TKey key, TValue value)
-        {
-            return dictionary.AddOrUpdate(key, value, (k, v) => value);
-        }
-    }
 
-    class FolderEqualityComparer : IEqualityComparer<string>
-    {
-        public bool Equals(string x, string y)
-        {
-            return string.Equals(x, y, StringComparison.OrdinalIgnoreCase);
-        }
-
-        public int GetHashCode(string obj)
-        {
-            return obj.GetHashCode();
-        }
-    }
 
     public sealed class TuviMail : ITuviMail, IDisposable
     {
-        private bool _isDisposed;
+        private volatile bool _isDisposed;
+        private readonly object _lifecycleLock = new object();
+        private readonly HashSet<SchedulerWithTimer> _ownedSchedulers = new HashSet<SchedulerWithTimer>();
+        private readonly Dictionary<SchedulerWithTimer, SchedulerStop> _schedulerStops = new Dictionary<SchedulerWithTimer, SchedulerStop>();
+        private readonly Dictionary<EmailAddress, AccountDeletion> _accountDeletions = new Dictionary<EmailAddress, AccountDeletion>();
+        private readonly Dictionary<EmailAddress, TaskCompletionSource<bool>> _accountAdditions = new Dictionary<EmailAddress, TaskCompletionSource<bool>>();
+        private readonly AsyncLocal<TaskCompletionSource<bool>[]> _executingAccountAdditions = new AsyncLocal<TaskCompletionSource<bool>[]>();
+        private readonly AsyncLocal<AccountDeletion> _executingAccountDeletion = new AsyncLocal<AccountDeletion>();
+        private readonly Dictionary<int, AccountUpdate> _accountUpdates = new Dictionary<int, AccountUpdate>();
+        private readonly AsyncLocal<AccountUpdate> _executingAccountUpdate = new AsyncLocal<AccountUpdate>();
+        private readonly AsyncLocal<OwnedAccountService> _preparingAccountService = new AsyncLocal<OwnedAccountService>();
+        private readonly HashSet<OwnedAccountService> _ownedAccountServices = new HashSet<OwnedAccountService>();
+        private readonly List<Exception> _serviceCleanupFailures = new List<Exception>();
+        private long _accountMembershipVersion;
+        private readonly Func<Func<CancellationToken, Task>, double, SchedulerWithTimer> _schedulerFactory;
+        private Task _disposeCompletion;
+        private Task _applicationResetCompletion;
+        private int _contactNotificationsStopped;
         private readonly IMailBoxFactory MailBoxFactory;
         private readonly IMailServerTester MailServerTester;
         private readonly IDataStorage DataStorage;
         private readonly ISecurityManager SecurityManager;
         private readonly IBackupManager BackupManager;
         private readonly IDecStorageClient DecStorageClient;
-        public ICredentialsManager CredentialsManager { get; private set; }
+        private readonly ICredentialsManager _credentialsManager;
+        public ICredentialsManager CredentialsManager
+        {
+            get
+            {
+                CheckDisposed();
+                return _credentialsManager;
+            }
+        }
 
-        private ConcurrentDictionary<int, AccountGroup> AccountGroupCache = new ConcurrentDictionary<int, AccountGroup>();
-        private ConcurrentDictionary<int, Account> AccountCache = new ConcurrentDictionary<int, Account>();
-        private ConcurrentDictionary<EmailAddress, IAccountService> AccountServiceCache = new ConcurrentDictionary<EmailAddress, IAccountService>();
-        private ConcurrentDictionary<EmailAddress, SchedulerWithTimer> AccountSchedulers = new ConcurrentDictionary<EmailAddress, SchedulerWithTimer>();
-        private ConcurrentDictionary<Folder, IAccountService> FolderToAccountMapping = new ConcurrentDictionary<Folder, IAccountService>();
+        private sealed class SchedulerStop
+        {
+            public readonly SchedulerWithTimer Scheduler;
+            public readonly EmailAddress Email;
+            public readonly Task Action;
+            public readonly TaskCompletionSource<Exception> Completion = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+            public int Started;
+
+            public SchedulerStop(SchedulerWithTimer scheduler, EmailAddress email)
+            {
+                Scheduler = scheduler;
+                Email = email;
+                Action = scheduler.PrepareStop();
+            }
+        }
+
+        private sealed class AccountDeletion
+        {
+            public readonly Account Account;
+            public readonly EmailAddress Email;
+            public readonly int AccountId;
+            public readonly OwnedAccountService[] Services;
+            public readonly TaskCompletionSource<bool> Completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            public bool NeedsScheduler;
+
+            public AccountDeletion(Account account, OwnedAccountService[] services)
+            {
+                Account = account;
+                Services = services;
+                Email = account.Email;
+                AccountId = account.Id;
+            }
+        }
+
+        private sealed class ServicePreparation
+        {
+            public readonly OwnedAccountService Service;
+            public readonly bool Created;
+            public bool Retained;
+
+            public ServicePreparation(OwnedAccountService service, bool created)
+            {
+                Service = service;
+                Created = created;
+            }
+        }
+
+        private sealed class AccountUpdate
+        {
+            public readonly int AccountId;
+            public readonly EmailAddress Email;
+            public readonly bool ChangesSource;
+            public readonly OwnedAccountService[] Services;
+            public readonly Task Check;
+            public readonly TaskCompletionSource<bool> Completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public AccountUpdate(Account account, bool changesSource, OwnedAccountService[] services, Task check)
+            {
+                AccountId = account.Id;
+                Email = account.Email;
+                ChangesSource = changesSource;
+                Services = services;
+                Check = check;
+            }
+        }
+
+        private sealed class AccountScheduler
+        {
+            public readonly int AccountId;
+            public readonly SchedulerWithTimer Scheduler;
+
+            public AccountScheduler(int accountId, SchedulerWithTimer scheduler)
+            {
+                AccountId = accountId;
+                Scheduler = scheduler;
+            }
+        }
+
+        private ConcurrentDictionary<EmailAddress, OwnedAccountService> AccountServiceCache = new ConcurrentDictionary<EmailAddress, OwnedAccountService>();
+        private ConcurrentDictionary<EmailAddress, AccountScheduler> AccountSchedulers = new ConcurrentDictionary<EmailAddress, AccountScheduler>();
 
         public event EventHandler<MessagesReceivedEventArgs> MessagesReceived;
         public event EventHandler<UnreadMessagesReceivedEventArgs> UnreadMessagesReceived;
@@ -90,7 +172,6 @@ namespace Tuvi.Core.Impl
         public event EventHandler<ContactAddedEventArgs> ContactAdded;
         public event EventHandler<ContactChangedEventArgs> ContactChanged;
         public event EventHandler<ContactDeletedEventArgs> ContactDeleted;
-        public event EventHandler<EventArgs> WipeAllDataNeeded;
 
         public TuviMail(
             IMailBoxFactory mailBoxFactory,
@@ -101,6 +182,21 @@ namespace Tuvi.Core.Impl
             ICredentialsManager credentialsManager,
             ImplementationDetailsProvider implementationDetailsProvider,
             IDecStorageClient decStorageClient)
+            : this(mailBoxFactory, mailServerTester, dataStorage, securityManager, backupManager, credentialsManager,
+                  implementationDetailsProvider, decStorageClient, (action, interval) => new SchedulerWithTimer(action, interval))
+        {
+        }
+
+        internal TuviMail(
+            IMailBoxFactory mailBoxFactory,
+            IMailServerTester mailServerTester,
+            IDataStorage dataStorage,
+            ISecurityManager securityManager,
+            IBackupManager backupManager,
+            ICredentialsManager credentialsManager,
+            ImplementationDetailsProvider implementationDetailsProvider,
+            IDecStorageClient decStorageClient,
+            Func<Func<CancellationToken, Task>, double, SchedulerWithTimer> schedulerFactory)
         {
             if (mailBoxFactory is null)
             {
@@ -145,8 +241,9 @@ namespace Tuvi.Core.Impl
             DataStorage = dataStorage;
             SecurityManager = securityManager;
             BackupManager = backupManager;
-            CredentialsManager = credentialsManager;
+            _credentialsManager = credentialsManager;
             DecStorageClient = decStorageClient;
+            _schedulerFactory = schedulerFactory ?? throw new ArgumentNullException(nameof(schedulerFactory));
 
             BackupManager.AccountRestoredAsync += RestoreAccountFromBackupAsync;
             BackupManager.MessagesRestoredAsync += RestoreMessagesFromBackupAsync;
@@ -154,17 +251,57 @@ namespace Tuvi.Core.Impl
             BackupManager.SetBackupDetails(implementationDetailsProvider);
             SecurityManager.SetKeyDerivationDetails(implementationDetailsProvider);
 
-            DataStorage.ContactAdded += (sender, args) => ContactAdded?.Invoke(sender, args);
-            DataStorage.ContactChanged += (sender, args) => ContactChanged?.Invoke(sender, args);
+            DataStorage.ContactAdded += OnStorageContactAdded;
+            DataStorage.ContactChanged += OnStorageContactChanged;
+        }
+
+        private void OnStorageContactAdded(object sender, ContactAddedEventArgs args)
+        {
+            RaiseContactNotification(ContactAdded, sender, args);
+        }
+
+        private void OnStorageContactChanged(object sender, ContactChangedEventArgs args)
+        {
+            RaiseContactNotification(ContactChanged, sender, args);
+        }
+
+        private void StopContactNotifications()
+        {
+            if (Interlocked.Exchange(ref _contactNotificationsStopped, 1) == 0)
+            {
+                DataStorage.ContactAdded -= OnStorageContactAdded;
+                DataStorage.ContactChanged -= OnStorageContactChanged;
+            }
+        }
+
+        private void RaiseContactNotification<TEventArgs>(EventHandler<TEventArgs> handlers, object sender, TEventArgs args)
+            where TEventArgs : EventArgs
+        {
+            if (handlers == null || _isDisposed)
+            {
+                return;
+            }
+            foreach (EventHandler<TEventArgs> handler in handlers.GetInvocationList())
+            {
+                if (_isDisposed)
+                {
+                    return;
+                }
+                // Admission occurs at this check. A callback admitted before reset
+                // or disposal may still run later; external handlers hold no lock.
+                handler(sender, args);
+            }
         }
 
         public ISecurityManager GetSecurityManager()
         {
+            CheckDisposed();
             return SecurityManager;
         }
 
         public IBackupManager GetBackupManager()
         {
+            CheckDisposed();
             return BackupManager;
         }
 
@@ -184,73 +321,282 @@ namespace Tuvi.Core.Impl
 
         public async Task<bool> InitializeApplicationAsync(string password, CancellationToken cancellationToken)
         {
+            lock (_lifecycleLock)
+            {
+                CheckLifecycleReentryLocked();
+                CheckDisposed();
+            }
+            await WaitForIncomingSourceChangesAsync(cancellationToken).ConfigureAwait(false);
             try
             {
                 await SecurityManager.StartAsync(password, cancellationToken).ConfigureAwait(false);
-                await InitializeAndStartAllAccountSchedulersAsync(cancellationToken).ConfigureAwait(false);
-                return true;
             }
             catch (DataBasePasswordException)
             {
+                CheckDisposed();
                 return false;
             }
+            await InitializeAndStartAllAccountSchedulersAsync(cancellationToken).ConfigureAwait(false);
+            CheckDisposed();
+            return true;
         }
 
         private async Task InitializeAndStartAllAccountSchedulersAsync(CancellationToken cancellationToken)
         {
-            try
+            await CancelAccountSchedulersAsync().ConfigureAwait(false);
+            while (true)
             {
-                AccountSchedulers.Clear();
-
-                var accounts = await GetAccountsAsync(cancellationToken).ConfigureAwait(false);
-                foreach (var account in accounts)
+                await WaitForIncomingSourceChangesAsync(cancellationToken).ConfigureAwait(false);
+                long version;
+                lock (_lifecycleLock)
                 {
-                    AddAndStartAccountScheduler(account);
+                    CheckDisposed();
+                    version = _accountMembershipVersion;
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                // Do nothing. Operation was cancelled.
-            }
-#pragma warning disable CA1031 // Do not catch general exception types
-            catch (Exception ex)
-#pragma warning restore CA1031 // Do not catch general exception types
-            {
-                this.Log().LogError(ex, "An error occurred while initializing and starting all account scheduler");
+                List<Account> accounts;
+                try
+                {
+                    accounts = await GetAccountsAsync(cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    CheckDisposed();
+                    return;
+                }
+                catch (DataBaseResetException)
+                {
+                    throw;
+                }
+                catch (ObjectDisposedException)
+                {
+                    throw;
+                }
+#pragma warning disable CA1031 // Preserve diagnostics for account loading failures.
+                catch (Exception ex)
+#pragma warning restore CA1031
+                {
+                    this.Log().LogError(ex, "An error occurred while initializing and starting all account scheduler");
+                    return;
+                }
+                lock (_lifecycleLock)
+                {
+                    CheckDisposed();
+                    if (version != _accountMembershipVersion)
+                    {
+                        continue;
+                    }
+                    foreach (var account in accounts)
+                    {
+                        if (_accountDeletions.TryGetValue(account.Email, out var deletion))
+                        {
+                            if (deletion.AccountId == account.Id)
+                            {
+                                deletion.NeedsScheduler = true;
+                            }
+                        }
+                        else if (!_accountAdditions.ContainsKey(account.Email) && !AccountSchedulers.ContainsKey(account.Email))
+                        {
+                            AddAndStartAccountScheduler(account);
+                        }
+                    }
+                    return;
+                }
             }
         }
 
-        private void AddAndStartAccountScheduler(Account account)
+        internal int OwnedSchedulerCount
         {
-            if (AccountSchedulers.ContainsKey(account.Email))
+            get
             {
-                return;
-            }
-
-            SchedulerWithTimer scheduler = new SchedulerWithTimer(
-                (schedulerCancellation) =>
+                lock (_lifecycleLock)
                 {
-                    if (_isDisposed)
-                    {
-                        return Task.CompletedTask;
-                    }
-                    return CheckForNewMessagesAsync(account, schedulerCancellation);
-                },
-                TimeSpan.FromMinutes(account.SynchronizationInterval).TotalMilliseconds);
-            scheduler.ExceptionOccurred += OnSchedulerExceptionOccurred;
+                    return _ownedSchedulers.Count;
+                }
+            }
+        }
 
-            AccountSchedulers[account.Email] = scheduler;
-            scheduler.Start();
+        internal SchedulerWithTimer GetAccountScheduler(EmailAddress email)
+        {
+            lock (_lifecycleLock)
+            {
+                return AccountSchedulers[email].Scheduler;
+            }
+        }
+
+        private void AddAndStartAccountScheduler(Account account, AccountDeletion restoring = null)
+        {
+            lock (_lifecycleLock)
+            {
+                CheckDisposed();
+                CheckSchedulerRegistrationLocked(account.Email, restoring);
+                if (AccountSchedulers.ContainsKey(account.Email))
+                {
+                    return;
+                }
+                var email = account.Email;
+                AccountScheduler registration = null;
+                var scheduler = _schedulerFactory(
+                    token => CheckForNewMessagesAsync(email, registration, token),
+                    TimeSpan.FromMinutes(account.SynchronizationInterval).TotalMilliseconds);
+                registration = new AccountScheduler(account.Id, scheduler);
+                scheduler.ExceptionOccurred += OnSchedulerExceptionOccurred;
+                _ownedSchedulers.Add(scheduler);
+                AccountSchedulers[email] = registration;
+                scheduler.Start();
+            }
+        }
+
+        private SchedulerStop RegisterSchedulerStopLocked(SchedulerWithTimer scheduler, EmailAddress email)
+        {
+            if (!_schedulerStops.TryGetValue(scheduler, out var stop))
+            {
+                stop = new SchedulerStop(scheduler, email);
+                _schedulerStops.Add(scheduler, stop);
+            }
+            return stop;
+        }
+
+        private SchedulerStop[] PrepareAllSchedulerStopsLocked()
+        {
+            foreach (var entry in AccountSchedulers)
+            {
+                RegisterSchedulerStopLocked(entry.Value.Scheduler, entry.Key);
+            }
+            AccountSchedulers.Clear();
+            return _schedulerStops.Values.ToArray();
+        }
+
+        private Task CancelAccountSchedulersAsync()
+        {
+            SchedulerStop[] stops;
+            lock (_lifecycleLock)
+            {
+                CheckDisposed();
+                stops = PrepareAllSchedulerStopsLocked();
+            }
+            return StopSchedulersAsync(stops);
+        }
+
+        private void StartSchedulerStops(IEnumerable<SchedulerStop> stops)
+        {
+            foreach (var stop in stops)
+            {
+                if (Interlocked.CompareExchange(ref stop.Started, 1, 0) == 0)
+                {
+                    _ = CompleteSchedulerStopAsync(stop);
+                }
+            }
+        }
+
+        private async Task CompleteSchedulerStopAsync(SchedulerStop stop)
+        {
+            var failures = new List<Exception>();
+            TryCleanup(stop.Scheduler.Cancel, failures);
+            try
+            {
+                await stop.Action.ConfigureAwait(false);
+            }
+#pragma warning disable CA1031 // Release the scheduler after cancellation and its action have both finished.
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                if (stop.Action.Exception != null)
+                {
+                    failures.AddRange(stop.Action.Exception.InnerExceptions);
+                }
+                else
+                {
+                    failures.Add(ex);
+                }
+            }
+            stop.Scheduler.ExceptionOccurred -= OnSchedulerExceptionOccurred;
+            TryCleanup(() =>
+            {
+                stop.Scheduler.Dispose();
+                lock (_lifecycleLock)
+                {
+                    _ownedSchedulers.Remove(stop.Scheduler);
+                    _schedulerStops.Remove(stop.Scheduler);
+                }
+            }, failures);
+            var failure = GetFailure(failures);
+            stop.Completion.TrySetResult(failure);
+            if (failure != null)
+            {
+                this.Log().LogError(failure, "An error occurred while stopping an account scheduler");
+            }
+        }
+
+        private Task StopSchedulersAsync(SchedulerStop[] stops)
+        {
+            StartSchedulerStops(stops);
+            return WaitForSchedulerStopsAsync(stops);
+        }
+
+        private static async Task WaitForSchedulerStopsAsync(IEnumerable<SchedulerStop> stops)
+        {
+            var failures = await Task.WhenAll(stops.Select(x => x.Completion.Task)).ConfigureAwait(false);
+            ThrowFailures(failures.Where(x => x != null).ToList());
+        }
+
+        private void CheckLifecycleReentryLocked()
+        {
+            var update = _executingAccountUpdate.Value;
+            bool updating = update != null && _accountUpdates.TryGetValue(update.AccountId, out var active) && ReferenceEquals(update, active);
+            var preparing = _preparingAccountService.Value;
+            if (updating || (preparing != null && preparing.IsPreparing) ||
+                _ownedSchedulers.Any(x => x.IsExecutingAction || x.IsExecutingCancellation) || _ownedAccountServices.Any(x => x.IsExecutingOperation))
+            {
+                throw new InvalidOperationException("An active check, service operation or cancellation callback must return before waiting for initialization, account deletion, a source change, reset or disposal.");
+            }
+        }
+
+        private static Exception GetFailure(List<Exception> failures)
+        {
+            return failures.Count == 0 ? null : failures.Count == 1 ? failures[0] : new AggregateException(failures);
+        }
+
+        private static void ThrowFailures(List<Exception> failures)
+        {
+            var failure = GetFailure(failures);
+            if (failure != null)
+            {
+                ExceptionDispatchInfo.Capture(failure).Throw();
+            }
         }
 
         private void OnSchedulerExceptionOccurred(object sender, ExceptionEventArgs args)
         {
-            ExceptionOccurred?.Invoke(sender, args);
+            ExceptionOccurred?.Invoke(this, args);
         }
 
-        private async Task CheckForNewMessagesForceAsync(Account account, CancellationToken cancellationToken, bool silent = false)
+        private async Task CheckForNewMessagesForceAsync(EmailAddress email, int accountId, CancellationToken cancellationToken)
         {
-            if (AccountSchedulers.TryGetValue(account.Email, out SchedulerWithTimer scheduler))
+            SchedulerWithTimer scheduler;
+            while (true)
+            {
+                Task change;
+                lock (_lifecycleLock)
+                {
+                    CheckDisposed();
+                    change = GetIncomingSourceChangeLocked(email, accountId);
+                    if (change == null)
+                    {
+                        if (!AccountSchedulers.TryGetValue(email, out var registration))
+                        {
+                            return;
+                        }
+                        if (registration.AccountId != accountId)
+                        {
+                            throw new AccountIsNotExistInDatabaseException();
+                        }
+                        scheduler = registration.Scheduler;
+                        break;
+                    }
+                }
+                await WaitForCompletionAsync(change, cancellationToken).ConfigureAwait(false);
+            }
+            if (scheduler != null)
             {
                 await scheduler.ExecuteActionForceAsync().ConfigureAwait(false);
             }
@@ -264,60 +610,91 @@ namespace Tuvi.Core.Impl
             }
         }
 
-        private async Task CheckForNewMessagesAsync(Account account, CancellationToken cancellationToken)
+        private bool IsCurrentAccountSchedulerLocked(EmailAddress email, AccountScheduler registration)
         {
-            List<EmailFolderError> failedEmailFolders = new List<EmailFolderError>();
-
-            try
-            {
-                CheckDisposed();
-                var accountService = GetAccountService(account);
-                await accountService.UpdateFolderStructureAsync(cancellationToken).ConfigureAwait(true);
-                foreach (var folder in account.FoldersStructure)
-                {
-                    CheckDisposed();
-                    await LoadNewMessagesAsync(folder, accountService, cancellationToken).ConfigureAwait(true);
-                }
-                if (!cancellationToken.IsCancellationRequested)
-                {
-                    CheckDisposed();
-                    await accountService.SynchronizeAsync(full: false, cancellationToken).ConfigureAwait(true);
-                }
-            }
-#pragma warning disable CA1031 // Do not catch general exception types
-            catch (Exception ex)
-#pragma warning restore CA1031 // Do not catch general exception types
-            {
-                RegisterException(ex, "An error occurred while checking for new messages");
-            }
+            // A source change can be waiting for this check, so the check must yield instead of joining it.
+            return !_isDisposed && registration != null && !_accountDeletions.ContainsKey(email) &&
+                AccountSchedulers.TryGetValue(email, out var current) && ReferenceEquals(current, registration) &&
+                (!_accountUpdates.TryGetValue(registration.AccountId, out var update) || !update.ChangesSource);
         }
 
-        public async Task ResetApplicationAsync()
+        private async Task CheckForNewMessagesAsync(EmailAddress email, AccountScheduler registration, CancellationToken cancellationToken)
         {
-            CheckDisposed();
-            if (await SecurityManager.IsNeverStartedAsync().ConfigureAwait(true))
+            if (_isDisposed)
             {
                 return;
             }
-            // reset caches
-            AccountGroupCache.Clear();
-            AccountCache.Clear();
-            AccountServiceCache.Clear();
-            foreach (var s in AccountSchedulers)
+            var owned = (OwnedAccountService)await GetAccountServiceAsync(email, registration.AccountId, cancellationToken, checking: registration).ConfigureAwait(false);
+            if (owned == null)
             {
-                s.Value.Cancel();
+                return;
             }
-            AccountSchedulers.Clear();
-            FolderToAccountMapping.Clear();
+            await owned.RunIfOpenAsync(async accountService =>
+            {
+                var current = owned.Account;
+                await accountService.UpdateFolderStructureAsync(cancellationToken).ConfigureAwait(false);
+                foreach (var folder in current.FoldersStructure)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (_isDisposed)
+                    {
+                        return;
+                    }
+                    await LoadNewMessagesAsync(folder, accountService, cancellationToken).ConfigureAwait(false);
+                }
+                if (!cancellationToken.IsCancellationRequested && !_isDisposed)
+                {
+                    await accountService.SynchronizeAsync(full: false, cancellationToken).ConfigureAwait(false);
+                }
+            }).ConfigureAwait(false);
+        }
 
-            // TODO: TVM-181 clear application cache like mailboxes and mails
-            await SecurityManager.ResetAsync().ConfigureAwait(true);
+        public Task ResetApplicationAsync()
+        {
+            TaskCompletionSource<bool> completion;
+            SchedulerStop[] stops;
+            Task[] operations;
+            lock (_lifecycleLock)
+            {
+                CheckShutdownReentryLocked();
+                if (_applicationResetCompletion != null)
+                {
+                    return _applicationResetCompletion;
+                }
+                CheckDisposed();
+                _isDisposed = true;
+                completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _applicationResetCompletion = completion.Task;
+                stops = PrepareAllSchedulerStopsLocked();
+                operations = GetAcceptedAccountOperationsLocked();
+            }
+            // Shutdown must make progress even if an external caller blocks its UI context in Dispose.
+            _ = Task.Run(() => CompleteApplicationResetAsync(stops, operations, completion));
+            return completion.Task;
+        }
 
-            WipeAllDataNeeded?.Invoke(this, null);
+        private async Task CompleteApplicationResetAsync(SchedulerStop[] stops, Task[] operations, TaskCompletionSource<bool> completion)
+        {
+            try
+            {
+                var failures = new List<Exception>();
+                TryCleanup(StopContactNotifications, failures);
+                await CompleteAccountWorkAsync(stops, operations, failures).ConfigureAwait(false);
+                ThrowFailures(failures);
+                await SecurityManager.ResetAsync().ConfigureAwait(false);
+                completion.TrySetResult(true);
+            }
+#pragma warning disable CA1031 // Every caller observes the same terminal reset outcome.
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                completion.TrySetException(ex);
+            }
         }
 
         public Task<bool> IsFirstApplicationStartAsync(CancellationToken cancellationToken)
         {
+            CheckDisposed();
             return SecurityManager.IsNeverStartedAsync(cancellationToken);
         }
 
@@ -356,137 +733,460 @@ namespace Tuvi.Core.Impl
         public async Task<IReadOnlyList<CompositeAccount>> GetCompositeAccountsAsync(CancellationToken cancellationToken)
         {
             CheckDisposed();
-            await LoadAccountsAsync(cancellationToken).ConfigureAwait(false);
-
-            // wrap accounts with CompositeAccount, but preserve previous behavior
-            var accountGroups = AccountCache.Values.GroupBy(x => x.GroupId);
-            var res = new List<CompositeAccount>();
-            var comparer = new FolderEqualityComparer();
-            foreach (var accountGroup in accountGroups)
+            var groups = await DataStorage.GetAccountGroupsAsync(cancellationToken).ConfigureAwait(false);
+            var accounts = await DataStorage.GetAccountsAsync(cancellationToken).ConfigureAwait(false);
+            CheckDisposed();
+            var groupIds = new HashSet<int>(groups.Select(x => x.Id));
+            var result = new List<CompositeAccount>();
+            foreach (var group in accounts.GroupBy(x => x.GroupId))
             {
-                var accounts = new List<Account>();
-                var defaultInboxFolders = new List<Folder>();
-                var mergedFolders = new Dictionary<string, List<Folder>>(comparer);
-                foreach (var account in accountGroup)
+                if (group.Key == 0)
                 {
-                    AccountGroup group = null;
-                    if (accountGroup.Key > 0)
+                    foreach (var account in group)
                     {
-                        if (!AccountGroupCache.TryGetValue(accountGroup.Key, out group))
-                        {
-                            // TODO: Need to create groups after backup restoring
-                            account.GroupId = 0; // HACK: Unknown group, reset group id to default.
-                            //continue; // skip, unknown group
-                        }
-                    }
-                    var accountService = GetAccountService(account);
-
-                    accounts.Add(account);
-
-                    foreach (var folder in account.FoldersStructure)
-                    {
-                        FolderToAccountMapping.AddOrReplace(folder, accountService);
-                        List<Folder> folders = null;
-                        if (!mergedFolders.TryGetValue(folder.FullName, out folders))
-                        {
-                            folders = new List<Folder>();
-                            mergedFolders.Add(folder.FullName, folders);
-                        }
-                        folders.Add(folder);
-
-                        if (folder.Id == account.DefaultInboxFolderId)
-                        {
-                            defaultInboxFolders.Add(folder);
-                        }
-                    }
-                    if (accountGroup.Key == 0)
-                    {
-                        AddCompositeFolder(accounts, mergedFolders.Values, defaultInboxFolders);
-                        accounts.Clear();
-                        mergedFolders.Clear();
-                        defaultInboxFolders.Clear();
+                        result.Add(CreateCompositeAccount(new[] { account }));
                     }
                 }
-
-                if (accountGroup.Key > 0)
+                else
                 {
-                    AddCompositeFolder(accounts, mergedFolders.Values, defaultInboxFolders);
+                    var members = group.ToList();
+                    if (!groupIds.Contains(group.Key))
+                    {
+                        foreach (var account in members)
+                        {
+                            account.GroupId = 0;
+                        }
+                    }
+                    result.Add(CreateCompositeAccount(members));
                 }
             }
-            return res;
-
-            void AddCompositeFolder(List<Account> accounts,
-                                    IEnumerable<List<Folder>> folders,
-                                    List<Folder> defaultInboxFolders)
-            {
-                var compositeFolders = folders.Select(x => new CompositeFolder(x, GetAccountService)).ToList();
-                res.Add(new CompositeAccount(compositeFolders, accounts, new CompositeFolder(defaultInboxFolders, GetAccountService)));
-            }
+            return result;
         }
 
-        private async Task LoadAccountsAsync(CancellationToken cancellationToken)
+        private CompositeAccount CreateCompositeAccount(IReadOnlyList<Account> accounts)
         {
-            var groups = await DataStorage.GetAccountGroupsAsync(cancellationToken).ConfigureAwait(false);
-            foreach (var group in groups)
-            {
-                AccountGroupCache.AddOrReplace(group.Id, group);
-            }
-
-            var accounts = await DataStorage.GetAccountsAsync(cancellationToken).ConfigureAwait(false);
-            foreach (var account in accounts)
-            {
-                AccountCache.AddOrReplace(account.Id, account);
-            }
+            var folders = accounts.SelectMany(x => x.FoldersStructure)
+                .GroupBy(x => x.FullName, StringComparer.OrdinalIgnoreCase)
+                .Select(x => new CompositeFolder(x.ToList(), RunAccountServiceAsync)).ToList();
+            var inboxes = accounts.SelectMany(account => account.FoldersStructure.Where(x => x.Id == account.DefaultInboxFolderId)).ToList();
+            return new CompositeAccount(folders, accounts, new CompositeFolder(inboxes, RunAccountServiceAsync));
         }
 
         private async Task<CompositeFolder> GetAllAccountsInboxAsync(CancellationToken cancellationToken)
         {
-            // wrap accounts with CompositeAccount, but preserve previous behavior
-            var accounts = await DataStorage.GetAccountsAsync(cancellationToken).ConfigureAwait(false);
-            var folders = new List<Folder>();
-            foreach (var account in accounts)
+            var accounts = await GetAccountsAsync(cancellationToken).ConfigureAwait(false);
+            CheckDisposed();
+            var folders = accounts.SelectMany(x => x.FoldersStructure.Where(folder => folder.IsInbox)).ToList();
+            return new CompositeFolder(folders, RunAccountServiceAsync);
+        }
+
+        public Task<IAccountService> GetAccountServiceAsync(EmailAddress email, CancellationToken cancellationToken)
+        {
+            return GetAccountServiceAsync(email, 0, cancellationToken);
+        }
+
+        private async Task<IAccountService> GetAccountServiceAsync(EmailAddress email, int accountId, CancellationToken cancellationToken,
+            AccountScheduler checking = null)
+        {
+            while (true)
             {
-                var accountService = GetAccountService(account);
-                foreach (var folder in account.FoldersStructure.Where(x => x.IsInbox))
+                long version;
+                Task change;
+                lock (_lifecycleLock)
                 {
-                    folders.Add(folder);
-                    FolderToAccountMapping.AddOrReplace(folder, accountService);
+                    if (checking != null && !IsCurrentAccountSchedulerLocked(email, checking))
+                    {
+                        return null;
+                    }
+                    CheckDisposed();
+                    change = checking == null ? GetIncomingSourceChangeLocked(email, accountId) : null;
+                    version = _accountMembershipVersion;
+                }
+                if (change != null)
+                {
+                    await WaitForCompletionAsync(change, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+                Account account;
+                try
+                {
+                    account = await (checking == null
+                        ? GetAccountAsync(email, cancellationToken)
+                        : DataStorage.GetAccountAsync(email, cancellationToken)).ConfigureAwait(false);
+                }
+                catch (AccountIsNotExistInDatabaseException) when (checking != null)
+                {
+                    return null;
+                }
+                if (accountId == 0 && checking == null)
+                {
+                    accountId = account.Id;
+                }
+                if (account.Id != accountId)
+                {
+                    if (checking != null)
+                    {
+                        return null;
+                    }
+                    throw new AccountIsNotExistInDatabaseException();
+                }
+                lock (_lifecycleLock)
+                {
+                    if (checking != null && !IsCurrentAccountSchedulerLocked(email, checking))
+                    {
+                        return null;
+                    }
+                    CheckDisposed();
+                    if (version != _accountMembershipVersion)
+                    {
+                        continue;
+                    }
+                    CheckSchedulerRegistrationLocked(email);
+                    if (AccountServiceCache.TryGetValue(email, out var cached) && !cached.IsClosing && cached.Matches(account))
+                    {
+                        return cached;
+                    }
+                }
+                var prepared = PrepareAccountService(account, expectedVersion: version, checking: checking);
+                OwnedAccountService retired = null;
+                try
+                {
+                    lock (_lifecycleLock)
+                    {
+                        if (checking != null && !IsCurrentAccountSchedulerLocked(email, checking))
+                        {
+                            return null;
+                        }
+                        CheckDisposed();
+                        if (version != _accountMembershipVersion)
+                        {
+                            continue;
+                        }
+                        var service = PublishAccountServiceLocked(prepared, out retired);
+                        if (service != null)
+                        {
+                            return service;
+                        }
+                    }
+                }
+                finally
+                {
+                    await DiscardPreparationAsync(prepared).ConfigureAwait(false);
+                    if (retired != null)
+                    {
+                        _ = RetireAccountServiceAsync(retired);
+                    }
                 }
             }
-            return new CompositeFolder(folders, GetAccountService);
         }
 
-        public async Task<IAccountService> GetAccountServiceAsync(EmailAddress email, CancellationToken cancellationToken)
-        {
-            CheckDisposed();
-            var account = await GetAccountAsync(email, cancellationToken).ConfigureAwait(false);
-            return GetAccountService(account);
-        }
 
-        private IAccountService GetAccountService(Account account)
+
+        private OwnedAccountService RemoveAccountServiceByKey(EmailAddress key)
         {
-            if (!AccountServiceCache.TryGetValue(account.Email, out IAccountService accountService))
+            if (!AccountServiceCache.TryRemove(key, out var service))
             {
-                accountService = CreateAccountService(account);
-                accountService = AccountServiceCache.GetOrAdd(account.Email, accountService);
+                return null;
             }
-            return accountService;
+            service.StopAdmission();
+            return service;
         }
 
-        private void RemoveAccountServiceByKey(EmailAddress key)
+        private Task GetIncomingSourceChangeLocked(EmailAddress email, int accountId)
         {
-            AccountServiceCache.TryRemove(key, out IAccountService _);
+            var update = accountId == 0
+                ? _accountUpdates.Values.FirstOrDefault(x => x.ChangesSource && x.Email.Equals(email))
+                : _accountUpdates.TryGetValue(accountId, out var current) ? current : null;
+            if (update == null || !update.ChangesSource)
+            {
+                return null;
+            }
+            CheckLifecycleReentryLocked();
+            return update.Completion.Task;
         }
 
-        private IAccountService CreateAccountService(Account account)
+        private async Task WaitForIncomingSourceChangesAsync(CancellationToken cancellationToken)
         {
-            IMessageProtector messageProtector = SecurityManager.GetMessageProtector();
-            var mailBox = CreateMailBox(account);
-            var accountService = new AccountService(account, DataStorage, mailBox, messageProtector);
+            while (true)
+            {
+                Task[] pending;
+                lock (_lifecycleLock)
+                {
+                    CheckDisposed();
+                    var updates = _accountUpdates.Values.Where(x => x.ChangesSource).ToArray();
+                    if (updates.Length != 0)
+                    {
+                        CheckLifecycleReentryLocked();
+                    }
+                    pending = updates.Select(x => x.Completion.Task).ToArray();
+                }
+                if (pending.Length == 0)
+                {
+                    return;
+                }
+                await WaitForCompletionAsync(Task.WhenAll(pending), cancellationToken).ConfigureAwait(false);
+            }
+        }
 
-            SubscribeOnServiceEvents(accountService);
+        private static async Task WaitForCompletionAsync(Task task, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!cancellationToken.CanBeCanceled)
+            {
+                await task.ConfigureAwait(false);
+                return;
+            }
+            var canceled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (cancellationToken.Register(() => canceled.TrySetResult(true)))
+            {
+                await Task.WhenAny(task, canceled.Task).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                await task.ConfigureAwait(false);
+            }
+        }
 
-            return accountService;
+        private async Task<(Account Original, AccountUpdate Update)> BeginAccountUpdateAsync(Account account, OAuthUpdateMode oauthMode, bool restoreAuthorization,
+            CancellationToken cancellationToken)
+        {
+            int accountId = restoreAuthorization ? 0 : account.Id;
+            while (true)
+            {
+                long version;
+                lock (_lifecycleLock)
+                {
+                    CheckDisposed();
+                    CheckSchedulerRegistrationLocked(account.Email);
+                    version = _accountMembershipVersion;
+                }
+                var original = await DataStorage.GetAccountAsync(account.Email, cancellationToken).ConfigureAwait(false);
+                if (accountId == 0)
+                {
+                    accountId = original.Id;
+                }
+                if (accountId != original.Id)
+                {
+                    throw new AccountIsNotExistInDatabaseException();
+                }
+                account.Id = accountId;
+                Task pending;
+                lock (_lifecycleLock)
+                {
+                    CheckDisposed();
+                    CheckSchedulerRegistrationLocked(account.Email);
+                    if (version != _accountMembershipVersion)
+                    {
+                        continue;
+                    }
+                    if (_accountUpdates.TryGetValue(accountId, out var current))
+                    {
+                        CheckLifecycleReentryLocked();
+                        pending = current.Completion.Task;
+                    }
+                    else
+                    {
+                        var services = _ownedAccountServices.Where(x => x.AccountId == accountId).ToArray();
+                        bool changesSource = !OwnedAccountService.HaveSameIncomingSource(original, account) || services.Any(x => !x.HasSameIncomingSource(account));
+                        if (changesSource)
+                        {
+                            CheckLifecycleReentryLocked();
+                        }
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (!restoreAuthorization &&
+                            oauthMode == OAuthUpdateMode.PreserveCurrent &&
+                            original.AuthData is OAuth2Data &&
+                            account.AuthData is BasicAuthData)
+                        {
+                            throw new ArgumentException(
+                                "Basic credentials conflict with the saved OAuth authorization in PreserveCurrent mode.",
+                                nameof(account));
+                        }
+                        Task check = Task.CompletedTask;
+                        if (changesSource)
+                        {
+                            if (AccountSchedulers.TryGetValue(account.Email, out var registration))
+                            {
+                                check = registration.Scheduler.GetActionTask();
+                            }
+                            foreach (var service in services)
+                            {
+                                service.StopAdmission();
+                            }
+                            AccountServiceCache.TryRemove(account.Email, out OwnedAccountService _);
+                        }
+                        var update = new AccountUpdate(original, changesSource, changesSource ? services : Array.Empty<OwnedAccountService>(), check);
+                        _accountUpdates.Add(accountId, update);
+                        ++_accountMembershipVersion;
+                        return (original, update);
+                    }
+                }
+                await WaitForCompletionAsync(pending, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        private void CompleteAccountUpdateLocked(AccountUpdate update)
+        {
+            if (_accountUpdates.TryGetValue(update.AccountId, out var current) && ReferenceEquals(current, update))
+            {
+                _accountUpdates.Remove(update.AccountId);
+                ++_accountMembershipVersion;
+                update.Completion.TrySetResult(true);
+            }
+        }
+
+        private async Task WaitForPreviousCheckAsync(Task check)
+        {
+            try
+            {
+                await check.ConfigureAwait(false);
+            }
+#pragma warning disable CA1031 // The completed check owns its error; a source change only waits for its completion.
+            catch (Exception ex)
+            {
+                this.Log().LogDebug(ex, "The previous account check finished with an error before a source change");
+            }
+#pragma warning restore CA1031
+        }
+
+        private ServicePreparation PrepareAccountService(Account account, long expectedVersion,
+            AccountUpdate updating = null, AccountScheduler checking = null)
+        {
+            OwnedAccountService owned;
+            lock (_lifecycleLock)
+            {
+                if (checking != null && !IsCurrentAccountSchedulerLocked(account.Email, checking))
+                {
+                    return null;
+                }
+                CheckDisposed();
+                if (_accountUpdates.TryGetValue(account.Id, out var update) && update.ChangesSource && !ReferenceEquals(update, updating))
+                {
+                    return null;
+                }
+                if (expectedVersion != _accountMembershipVersion)
+                {
+                    return null;
+                }
+                CheckSchedulerRegistrationLocked(account.Email);
+                if (AccountServiceCache.TryGetValue(account.Email, out var current) && !current.IsClosing && current.Matches(account))
+                {
+                    return new ServicePreparation(current, false);
+                }
+                owned = new OwnedAccountService(account);
+                _ownedAccountServices.Add(owned);
+            }
+            IMailBox mailbox = null;
+            var previousPreparation = _preparingAccountService.Value;
+            _preparingAccountService.Value = owned;
+            try
+            {
+                var protector = SecurityManager.GetMessageProtector();
+                mailbox = CreateMailBox(account);
+                var service = new AccountService(account, DataStorage, mailbox, protector);
+                SubscribeOnServiceEvents(service);
+                owned.Initialize(service, mailbox);
+                return new ServicePreparation(owned, true);
+            }
+            catch
+            {
+                owned.Initialize(null, mailbox);
+                _ = RetireAccountServiceAsync(owned);
+                throw;
+            }
+            finally
+            {
+                _preparingAccountService.Value = previousPreparation;
+            }
+        }
+
+        private OwnedAccountService PublishAccountServiceLocked(ServicePreparation prepared, out OwnedAccountService retired,
+            AccountUpdate updating = null)
+        {
+            retired = null;
+            CheckDisposed();
+            if (prepared == null)
+            {
+                return null;
+            }
+            var candidate = prepared.Service;
+            if (_accountUpdates.TryGetValue(candidate.AccountId, out var update) && update.ChangesSource && !ReferenceEquals(update, updating))
+            {
+                return null;
+            }
+            var email = candidate.Account.Email;
+            CheckSchedulerRegistrationLocked(email);
+            if (AccountServiceCache.TryGetValue(email, out var current) && !current.IsClosing && current.Matches(candidate.Account))
+            {
+                if (ReferenceEquals(current, candidate))
+                {
+                    prepared.Retained = true;
+                }
+                return current;
+            }
+            if (candidate.IsClosing)
+            {
+                return null;
+            }
+            (CredentialsManager as CredentialsManagement.CredentialsManager)?.AcceptAccount(candidate.Account);
+            retired = RemoveAccountServiceByKey(email);
+            AccountServiceCache[email] = candidate;
+            ++_accountMembershipVersion;
+            prepared.Retained = true;
+            return candidate;
+        }
+
+        private Task DiscardPreparationAsync(ServicePreparation prepared)
+        {
+            return prepared != null && prepared.Created && !prepared.Retained ? RetireAccountServiceAsync(prepared.Service) : Task.CompletedTask;
+        }
+
+        private async Task RetireAccountServiceAsync(OwnedAccountService service)
+        {
+            try
+            {
+                await service.CloseAsync().ConfigureAwait(false);
+            }
+#pragma warning disable CA1031 // Log every close failure; retain shutdown failures for the terminal cleanup owner.
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                lock (_lifecycleLock)
+                {
+                    if (_isDisposed && !_serviceCleanupFailures.Contains(ex))
+                    {
+                        _serviceCleanupFailures.Add(ex);
+                    }
+                }
+                this.Log().LogError(ex, "An error occurred while closing an account mailbox");
+            }
+            finally
+            {
+                lock (_lifecycleLock)
+                {
+                    _ownedAccountServices.Remove(service);
+                }
+            }
+        }
+
+        private async Task CloseAccountServicesAsync()
+        {
+            OwnedAccountService[] services;
+            lock (_lifecycleLock)
+            {
+                services = _ownedAccountServices.ToArray();
+                foreach (var service in services)
+                {
+                    service.StopAdmission();
+                }
+                AccountServiceCache.Clear();
+            }
+            await Task.WhenAll(services.Select(RetireAccountServiceAsync)).ConfigureAwait(false);
+            List<Exception> failures;
+            lock (_lifecycleLock)
+            {
+                failures = _serviceCleanupFailures.ToList();
+                _serviceCleanupFailures.Clear();
+            }
+            ThrowFailures(failures);
         }
 
         private void SubscribeOnServiceEvents(IAccountService accountService)
@@ -510,16 +1210,73 @@ namespace Tuvi.Core.Impl
                 throw new ArgumentNullException(nameof(account));
             }
 
-            if (await ExistsAccountWithEmailAddressAsync(account.Email, cancellationToken).ConfigureAwait(false))
+            var email = account.Email;
+            var addition = BeginAccountAddition(email);
+            var previous = _executingAccountAdditions.Value;
+            _executingAccountAdditions.Value = (previous ?? Array.Empty<TaskCompletionSource<bool>>()).Concat(new[] { addition }).ToArray();
+            try
             {
-                throw new AccountAlreadyExistInDatabaseException();
-            }
+                if (await ExistsAccountWithEmailAddressAsync(email, cancellationToken).ConfigureAwait(false))
+                {
+                    throw new AccountAlreadyExistInDatabaseException();
+                }
 
-            using (var mailBox = CreateMailBox(account))
+                var login = account.AuthData is OAuth2Data
+                    ? (CredentialsManager as CredentialsManagement.CredentialsManager)?.GetLoginAuthorization(account)
+                    : null;
+                using (var mailBox = CreateMailBox(account))
+                {
+                    await IncreaseDecentralizedAccountIndexIfNeededAsync(account, cancellationToken).ConfigureAwait(false);
+                    await AccountService.TryToAccountUpdateFolderStructureAsync(account, mailBox, cancellationToken).ConfigureAwait(false);
+                }
+                await AddAccountToStorageAsync(account, addition, login, cancellationToken).ConfigureAwait(false);
+            }
+            finally
             {
-                await IncreaseDecentralizedAccountIndexIfNeededAsync(account, cancellationToken).ConfigureAwait(true);
-                await AccountService.TryToAccountUpdateFolderStructureAsync(account, mailBox, cancellationToken).ConfigureAwait(false);
-                await AddAccountToStorageAsync(account, cancellationToken).ConfigureAwait(false);
+                EndAccountAddition(email, addition);
+                _executingAccountAdditions.Value = previous;
+            }
+        }
+
+        private TaskCompletionSource<bool> BeginAccountAddition(EmailAddress email)
+        {
+            lock (_lifecycleLock)
+            {
+                CheckDisposed();
+                if (_accountAdditions.ContainsKey(email) || _accountDeletions.ContainsKey(email))
+                {
+                    throw new InvalidOperationException("An account operation is already in progress for this address.");
+                }
+                var addition = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _accountAdditions.Add(email, addition);
+                ++_accountMembershipVersion;
+                return addition;
+            }
+        }
+
+        private void EndAccountAddition(EmailAddress email, TaskCompletionSource<bool> addition)
+        {
+            lock (_lifecycleLock)
+            {
+                CompleteAccountAdditionLocked(email, addition);
+            }
+        }
+
+        private void CompleteAccountAdditionLocked(EmailAddress email, TaskCompletionSource<bool> addition)
+        {
+            if (addition != null && _accountAdditions.TryGetValue(email, out var current) && ReferenceEquals(current, addition))
+            {
+                _accountAdditions.Remove(email);
+                ++_accountMembershipVersion;
+                addition.TrySetResult(true);
+            }
+        }
+
+        private void CheckSchedulerRegistrationLocked(EmailAddress email, AccountDeletion restoring = null)
+        {
+            if (_accountDeletions.TryGetValue(email, out var deletion) && !ReferenceEquals(deletion, restoring))
+            {
+                throw new InvalidOperationException("The account is being deleted; only its deletion owner may restore synchronization.");
             }
         }
 
@@ -589,47 +1346,289 @@ namespace Tuvi.Core.Impl
             await DataStorage.SetSettingsAsync(settings, cancellationToken).ConfigureAwait(false);
         }
 
-        private async Task AddAccountToStorageAsync(Account account, CancellationToken cancellationToken = default)
+        private async Task AddAccountToStorageAsync(Account account, TaskCompletionSource<bool> addition,
+            CredentialsManagement.CredentialsManager.OAuthAuthorization login = null, CancellationToken cancellationToken = default)
         {
-            await DataStorage.AddAccountAsync(account, cancellationToken).ConfigureAwait(false);
+            CredentialsManagement.CredentialsManager.OAuthLoginAcceptance acceptance = null;
+            try
+            {
+                if (login != null)
+                {
+                    var manager = (CredentialsManagement.CredentialsManager)CredentialsManager;
+                    acceptance = await manager.LockLoginAsync(login, cancellationToken).ConfigureAwait(false);
+                    account.AuthData = acceptance.Data;
+                }
+                lock (_lifecycleLock)
+                {
+                    CheckDisposed();
+                }
+                await DataStorage.AddAccountAsync(account, cancellationToken).ConfigureAwait(false);
+                acceptance?.Commit(account.Id);
+            }
+            finally
+            {
+                acceptance?.Dispose();
+            }
             await SecurityManager.CreateDefaultPgpKeysAsync(account).ConfigureAwait(false);
 
-            AddAndStartAccountScheduler(account);
-            AccountCache.AddOrReplace(account.Id, account);
+            int accountId = account.Id;
+            while (true)
+            {
+                long version;
+                Task change;
+                lock (_lifecycleLock)
+                {
+                    CheckDisposed();
+                    change = GetIncomingSourceChangeLocked(account.Email, accountId);
+                    version = _accountMembershipVersion;
+                }
+                if (change != null)
+                {
+                    await WaitForCompletionAsync(change, CancellationToken.None).ConfigureAwait(false);
+                    continue;
+                }
+                var stored = await DataStorage.GetAccountAsync(account.Email, CancellationToken.None).ConfigureAwait(false);
+                if (stored.Id != accountId)
+                {
+                    throw new AccountIsNotExistInDatabaseException();
+                }
+                lock (_lifecycleLock)
+                {
+                    CheckDisposed();
+                    if (version != _accountMembershipVersion)
+                    {
+                        continue;
+                    }
+                    if (login == null)
+                    {
+                        (CredentialsManager as CredentialsManagement.CredentialsManager)?.AcceptAccount(stored, true);
+                    }
+                    AddAndStartAccountScheduler(stored);
+                    CompleteAccountAdditionLocked(account.Email, addition);
+                    break;
+                }
+            }
 
             AccountAdded?.Invoke(this, new AccountEventArgs(account));
         }
 
         public async Task DeleteAccountAsync(Account account, CancellationToken cancellationToken)
         {
-            CheckDisposed();
+            lock (_lifecycleLock)
+            {
+                CheckLifecycleReentryLocked();
+                if (account != null)
+                {
+                    CheckSchedulerRegistrationLocked(account.Email);
+                }
+                CheckDisposed();
+            }
             if (account is null)
             {
                 throw new ArgumentNullException(nameof(account));
             }
-            foreach (var folder in account.FoldersStructure)
+            cancellationToken.ThrowIfCancellationRequested();
+            var email = account.Email;
+            int accountId = account.Id;
+            while (true)
             {
-                await DataStorage.DeleteFolderAsync(account.Email, folder.FullName, cancellationToken).ConfigureAwait(false);
+                long version;
+                lock (_lifecycleLock)
+                {
+                    CheckDisposed();
+                    CheckAccountAdditionLocked(email);
+                    CheckSchedulerRegistrationLocked(email);
+                    version = _accountMembershipVersion;
+                }
+                var stored = await DataStorage.GetAccountAsync(email, cancellationToken).ConfigureAwait(false);
+                if (accountId == 0)
+                {
+                    accountId = stored.Id;
+                }
+                if (stored.Id != accountId)
+                {
+                    throw new AccountIsNotExistInDatabaseException();
+                }
+                AccountDeletion deletion;
+                SchedulerStop[] stops;
+                lock (_lifecycleLock)
+                {
+                    CheckDisposed();
+                    CheckAccountAdditionLocked(email);
+                    CheckSchedulerRegistrationLocked(email);
+                    if (version != _accountMembershipVersion)
+                    {
+                        continue;
+                    }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    deletion = new AccountDeletion(stored, _ownedAccountServices.Where(x => x.AccountId == accountId).ToArray());
+                    _accountDeletions.Add(email, deletion);
+                    RemoveAccountServiceByKey(email);
+                    foreach (var service in deletion.Services)
+                    {
+                        service.StopAdmission();
+                    }
+                    ++_accountMembershipVersion;
+                    if (AccountSchedulers.TryRemove(email, out var registration))
+                    {
+                        deletion.NeedsScheduler = true;
+                        _ownedSchedulers.Add(registration.Scheduler);
+                        RegisterSchedulerStopLocked(registration.Scheduler, email);
+                    }
+                    stops = _schedulerStops.Values.Where(x => x.Email.Equals(email)).ToArray();
+                }
+                await CompleteAccountDeletionAsync(deletion, stops).ConfigureAwait(false);
+                return;
             }
-
-            SecurityManager.RemovePgpKeys(account);
-
-            RemoveAccountServiceByKey(account.Email);
-            RemoveAccountSchedulerByKey(account.Email);
-            AccountCache.TryRemove(account.Id, out Account _);
-
-            await DataStorage.DeleteAccountAsync(account, cancellationToken).ConfigureAwait(false);
-
-            AccountDeleted?.Invoke(this, new AccountEventArgs(account));
         }
 
-        private void RemoveAccountSchedulerByKey(EmailAddress key)
+        private void CheckAccountAdditionLocked(EmailAddress email)
         {
-            if (AccountSchedulers.TryRemove(key, out SchedulerWithTimer scheduler))
+            if (_accountAdditions.ContainsKey(email))
             {
-                scheduler.Cancel();
-                scheduler.ExceptionOccurred -= OnSchedulerExceptionOccurred;
-                scheduler.Dispose();
+                throw new InvalidOperationException("An account is being added or restored for this address.");
+            }
+        }
+
+
+
+        private async Task CompleteAccountDeletionAsync(AccountDeletion deletion, SchedulerStop[] stops)
+        {
+            var previous = _executingAccountDeletion.Value;
+            _executingAccountDeletion.Value = deletion;
+            Exception failure = null;
+            try
+            {
+                try
+                {
+                    try
+                    {
+                        await StopSchedulersAsync(stops).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        await Task.WhenAll(deletion.Services.Select(RetireAccountServiceAsync)).ConfigureAwait(false);
+                    }
+                    try
+                    {
+                        await DataStorage.DeleteAccountAsync(deletion.Account, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (AccountDeletionCommittedException ex)
+                    {
+                        failure = ex.InnerException ?? ex;
+                    }
+                }
+                catch
+                {
+                    bool restore;
+                    lock (_lifecycleLock)
+                    {
+                        restore = deletion.NeedsScheduler;
+                        // Initialization either delegates recovery here or observes a completed operation and reloads its snapshot.
+                        if (!restore)
+                        {
+                            CompleteAccountDeletionLocked(deletion);
+                        }
+                    }
+                    if (restore)
+                    {
+                        await RestoreAccountSchedulerAsync(deletion).ConfigureAwait(false);
+                    }
+                    throw;
+                }
+
+                lock (_lifecycleLock)
+                {
+                    ++_accountMembershipVersion;
+                }
+                var cleanupFailures = new List<Exception>();
+                TryCleanup(() => SecurityManager.RemovePgpKeys(deletion.Account), cleanupFailures);
+                TryCleanup(() => AccountDeleted?.Invoke(this, new AccountEventArgs(deletion.Account)), cleanupFailures);
+                if (failure == null)
+                {
+                    failure = GetFailure(cleanupFailures);
+                }
+                else
+                {
+                    foreach (var cleanupFailure in cleanupFailures)
+                    {
+                        this.Log().LogError(cleanupFailure, "An account cleanup failed after a committed deletion notification failure");
+                    }
+                }
+                if (failure != null)
+                {
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+                }
+            }
+            finally
+            {
+                _executingAccountDeletion.Value = previous;
+                lock (_lifecycleLock)
+                {
+                    CompleteAccountDeletionLocked(deletion);
+                }
+            }
+        }
+
+        private void CompleteAccountDeletionLocked(AccountDeletion deletion)
+        {
+            if (!deletion.Completion.Task.IsCompleted)
+            {
+                _accountDeletions.Remove(deletion.Email);
+                ++_accountMembershipVersion;
+                deletion.Completion.TrySetResult(true);
+            }
+        }
+
+        private async Task RestoreAccountSchedulerAsync(AccountDeletion deletion)
+        {
+            try
+            {
+                while (true)
+                {
+                    long version;
+                    Task change;
+                    lock (_lifecycleLock)
+                    {
+                        if (_isDisposed)
+                        {
+                            return;
+                        }
+                        change = GetIncomingSourceChangeLocked(deletion.Email, deletion.AccountId);
+                        version = _accountMembershipVersion;
+                    }
+                    if (change != null)
+                    {
+                        await WaitForCompletionAsync(change, CancellationToken.None).ConfigureAwait(false);
+                        continue;
+                    }
+                    var account = await DataStorage.GetAccountAsync(deletion.Email, CancellationToken.None).ConfigureAwait(false);
+                    if (account.Id != deletion.AccountId)
+                    {
+                        return;
+                    }
+                    lock (_lifecycleLock)
+                    {
+                        if (_isDisposed || AccountSchedulers.ContainsKey(deletion.Email) ||
+                            !_accountDeletions.TryGetValue(deletion.Email, out var current) || !ReferenceEquals(current, deletion))
+                        {
+                            return;
+                        }
+                        if (version != _accountMembershipVersion)
+                        {
+                            continue;
+                        }
+                        AddAndStartAccountScheduler(account, deletion);
+                        CompleteAccountDeletionLocked(deletion);
+                        return;
+                    }
+                }
+            }
+#pragma warning disable CA1031 // Preserve the original deletion error if synchronization cannot be restored.
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                this.Log().LogError(ex, "An error occurred while restoring account synchronization after an account deletion failure");
             }
         }
 
@@ -640,13 +1639,13 @@ namespace Tuvi.Core.Impl
 
             try
             {
-                var uniqueFolders = folder.Folders
+                var uniqueFolders = folder.Children
                     .GroupBy(f => f.AccountId)
                     .Select(g => g.First());
 
                 var tasks = uniqueFolders.Select(async item =>
                 {
-                    await CheckForNewMessagesForceAsync(item.Account, cancellationToken).ConfigureAwait(false);
+                    await CheckForNewMessagesForceAsync(item.Email, item.AccountId, cancellationToken).ConfigureAwait(false);
                 });
 
                 await Task.WhenAll(tasks).ConfigureAwait(false);
@@ -674,7 +1673,7 @@ namespace Tuvi.Core.Impl
             CheckDisposed();
 
             var accounts = await GetAccountsAsync(cancellationToken).ConfigureAwait(true);
-            var tasks = accounts.Select(x => CheckForNewMessagesForceAsync(x, cancellationToken)).ToArray();
+            var tasks = accounts.Select(x => CheckForNewMessagesForceAsync(x.Email, x.Id, cancellationToken)).ToArray();
             await Task.WhenAll(tasks).ConfigureAwait(true);
         }
 
@@ -704,7 +1703,8 @@ namespace Tuvi.Core.Impl
         private void RegisterException(Exception ex, string message, bool silent = false)
         {
             if (ex is OperationCanceledException ||
-                ex is ObjectDisposedException)
+                ex is ObjectDisposedException ||
+                ex is DataBaseResetException)
             {
                 return;
             }
@@ -719,17 +1719,26 @@ namespace Tuvi.Core.Impl
 
         private async Task RestoreAccountFromBackupAsync(Account account)
         {
-            var isAccountExist = await DataStorage
-                        .ExistsAccountWithEmailAddressAsync(account.Email)
-                        .ConfigureAwait(false);
-
-            if (isAccountExist)
+            var email = account.Email;
+            var addition = BeginAccountAddition(email);
+            var previous = _executingAccountAdditions.Value;
+            _executingAccountAdditions.Value = (previous ?? Array.Empty<TaskCompletionSource<bool>>()).Concat(new[] { addition }).ToArray();
+            try
             {
-                await UpdateAccountAsync(account).ConfigureAwait(false);
+                var isAccountExist = await DataStorage.ExistsAccountWithEmailAddressAsync(email).ConfigureAwait(false);
+                if (isAccountExist)
+                {
+                    await UpdateAccountCoreAsync(account, addition, OAuthUpdateMode.PreserveCurrent, CancellationToken.None, restoreAuthorization: true).ConfigureAwait(false);
+                }
+                else
+                {
+                    await AddAccountToStorageAsync(account, addition).ConfigureAwait(false);
+                }
             }
-            else
+            finally
             {
-                await AddAccountToStorageAsync(account).ConfigureAwait(false);
+                EndAccountAddition(email, addition);
+                _executingAccountAdditions.Value = previous;
             }
         }
 
@@ -747,8 +1756,7 @@ namespace Tuvi.Core.Impl
             var deckey = await SecurityManager.GetEmailPublicKeyStringAsync(email, cancellationToken).ConfigureAwait(false);
             var hybridAddress = email.MakeHybrid(deckey);
 
-            var decAccountService = GetAccountService(hybridAddress);
-            if (decAccountService != null)
+            if (await DataStorage.ExistsAccountWithEmailAddressAsync(hybridAddress, cancellationToken).ConfigureAwait(false))
             {
                 // we already have created hybrid account
                 return;
@@ -758,7 +1766,6 @@ namespace Tuvi.Core.Impl
             {
                 var group = new AccountGroup() { Name = email.Name };
                 await DataStorage.AddAccountGroupAsync(group, cancellationToken).ConfigureAwait(false);
-                AccountGroupCache.AddOrReplace(group.Id, group);
                 account.GroupId = group.Id;
                 await DataStorage.UpdateAccountAsync(account, cancellationToken).ConfigureAwait(false);
             }
@@ -775,24 +1782,212 @@ namespace Tuvi.Core.Impl
             await AddAccountAsync(decAccount, cancellationToken).ConfigureAwait(false);
         }
 
-        public async Task UpdateAccountAsync(Account account, CancellationToken cancellationToken = default)
+        public Task UpdateAccountAsync(Account account, OAuthUpdateMode oauthMode, CancellationToken cancellationToken = default)
+        {
+            return UpdateAccountCoreAsync(account, null, oauthMode, cancellationToken);
+        }
+
+        private async Task UpdateAccountCoreAsync(Account account, TaskCompletionSource<bool> addition, OAuthUpdateMode oauthMode, CancellationToken cancellationToken, bool restoreAuthorization = false)
         {
             if (account is null)
             {
                 throw new ArgumentNullException(nameof(account));
             }
-
-            CheckDisposed();
-            await DataStorage.UpdateAccountAuthAsync(account, cancellationToken).ConfigureAwait(false);
-
-            // Update account in cache
-            AccountCache.AddOrReplace(account.Id, account);
-            AccountGroupCache.TryRemove(account.GroupId, out AccountGroup _);
-            RemoveAccountServiceByKey(account.Email);
-
-            UpdateSchedulerInterval(account);
-
+            lock (_lifecycleLock)
+            {
+                // Cancellation callbacks are synchronous; detect their reentry before the first await loses that context.
+                if (_ownedAccountServices.Any(x => (account.Id == 0 ? x.Account.Email.Equals(account.Email) : x.AccountId == account.Id) && !x.HasSameIncomingSource(account)))
+                {
+                    CheckLifecycleReentryLocked();
+                }
+                _ = GetIncomingSourceChangeLocked(account.Email, account.Id);
+                CheckDisposed();
+                CheckSchedulerRegistrationLocked(account.Email);
+            }
+            if (oauthMode != OAuthUpdateMode.PreserveCurrent && oauthMode != OAuthUpdateMode.AcceptNewLogin)
+            {
+                throw new ArgumentOutOfRangeException(nameof(oauthMode));
+            }
+            var manager = _credentialsManager as CredentialsManagement.CredentialsManager;
+            CredentialsManagement.CredentialsManager.OAuthAuthorization login = null;
+            OAuth2Data confirmed = null;
+            if (oauthMode == OAuthUpdateMode.AcceptNewLogin)
+            {
+                ValidateOAuthLogin(account, account.AuthData as OAuth2Data);
+                // Retain the login itself before waiting; its token can rotate in the meantime.
+                login = manager?.GetLoginAuthorization(account);
+                var data = (OAuth2Data)account.AuthData;
+                confirmed = new OAuth2Data
+                {
+                    AccountId = account.Id,
+                    AuthAssistantId = data.AuthAssistantId,
+                    RefreshToken = data.RefreshToken
+                };
+            }
+            var (original, update) = await BeginAccountUpdateAsync(account, oauthMode, restoreAuthorization, cancellationToken).ConfigureAwait(false);
+            var previousUpdate = _executingAccountUpdate.Value;
+            _executingAccountUpdate.Value = update;
+            try
+            {
+                if (update.ChangesSource)
+                {
+                    var closing = Task.WhenAll(update.Services.Select(RetireAccountServiceAsync));
+                    // Old mail operations can need credentials, so acquire the login gate only after they finish.
+                    await WaitForCompletionAsync(Task.WhenAll(closing, WaitForPreviousCheckAsync(update.Check)), cancellationToken).ConfigureAwait(false);
+                }
+                CredentialsManagement.CredentialsManager.OAuthLoginAcceptance acceptance = null;
+                try
+                {
+                    bool replaceAuthorization;
+                    if (restoreAuthorization && account.AuthData is OAuth2Data archived)
+                    {
+                        confirmed = archived;
+                        replaceAuthorization = true;
+                    }
+                    else if (!restoreAuthorization && (account.AuthData is OAuth2Data || original.AuthData is OAuth2Data))
+                    {
+                        replaceAuthorization = oauthMode == OAuthUpdateMode.AcceptNewLogin;
+                        if (replaceAuthorization)
+                        {
+                            if (login != null)
+                            {
+                                acceptance = await manager.LockLoginAsync(login, cancellationToken).ConfigureAwait(false);
+                                confirmed = acceptance.Data;
+                            }
+                            ValidateOAuthLogin(account, confirmed);
+                            var current = await DataStorage.GetAccountAsync(update.Email, cancellationToken).ConfigureAwait(false);
+                            if (current.Id != update.AccountId || confirmed.AccountId != update.AccountId)
+                            {
+                                throw new AccountIsNotExistInDatabaseException();
+                            }
+                            account.AuthData = confirmed;
+                        }
+                    }
+                    else
+                    {
+                        replaceAuthorization = !Equals(account.AuthData, original.AuthData);
+                    }
+                    lock (_lifecycleLock)
+                    {
+                        CheckDisposed();
+                        CheckSchedulerRegistrationLocked(update.Email);
+                    }
+                    if (replaceAuthorization)
+                    {
+                        await DataStorage.UpdateAccountAuthAsync(account, cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await DataStorage.UpdateAccountAsync(account, cancellationToken).ConfigureAwait(false);
+                    }
+                    if (confirmed != null)
+                    {
+                        lock (_lifecycleLock)
+                        {
+                            // Finish accepting the committed token even if caller cancellation or shutdown followed the write.
+                            if (acceptance != null)
+                            {
+                                acceptance.Commit(update.AccountId);
+                            }
+                            else if (restoreAuthorization)
+                            {
+                                manager?.RestoreAccountAuthorization(account);
+                            }
+                            ++_accountMembershipVersion;
+                        }
+                    }
+                }
+                finally
+                {
+                    acceptance?.Dispose();
+                }
+                account = await PublishUpdatedAccountAsync(update, addition).ConfigureAwait(false);
+            }
+            finally
+            {
+                _executingAccountUpdate.Value = previousUpdate;
+                lock (_lifecycleLock)
+                {
+                    CompleteAccountUpdateLocked(update);
+                }
+            }
             AccountUpdated?.Invoke(this, new AccountEventArgs(account));
+        }
+
+        private async Task<Account> PublishUpdatedAccountAsync(AccountUpdate update, TaskCompletionSource<bool> addition)
+        {
+            while (true)
+            {
+                long version;
+                lock (_lifecycleLock)
+                {
+                    CheckDisposed();
+                    CheckSchedulerRegistrationLocked(update.Email);
+                    version = _accountMembershipVersion;
+                }
+                var stored = await DataStorage.GetAccountAsync(update.Email, CancellationToken.None).ConfigureAwait(false);
+                if (stored.Id != update.AccountId)
+                {
+                    throw new AccountIsNotExistInDatabaseException();
+                }
+                lock (_lifecycleLock)
+                {
+                    CheckDisposed();
+                    CheckSchedulerRegistrationLocked(update.Email);
+                    if (version != _accountMembershipVersion)
+                    {
+                        continue;
+                    }
+                    if (AccountSchedulers.TryGetValue(update.Email, out var registration) && registration.AccountId == update.AccountId)
+                    {
+                        registration.Scheduler.Interval = TimeSpan.FromMinutes(stored.SynchronizationInterval).TotalMilliseconds;
+                    }
+                }
+                var prepared = PrepareAccountService(stored, expectedVersion: version, updating: update);
+                OwnedAccountService retired = null;
+                try
+                {
+                    lock (_lifecycleLock)
+                    {
+                        CheckDisposed();
+                        CheckSchedulerRegistrationLocked(update.Email);
+                        if (version != _accountMembershipVersion)
+                        {
+                            continue;
+                        }
+                        var service = PublishAccountServiceLocked(prepared, out retired, updating: update);
+                        if (service != null)
+                        {
+                            var account = service.Account;
+                            CompleteAccountAdditionLocked(update.Email, addition);
+                            CompleteAccountUpdateLocked(update);
+                            UpdateSchedulerInterval(account);
+                            return account;
+                        }
+                    }
+                }
+                finally
+                {
+                    await DiscardPreparationAsync(prepared).ConfigureAwait(false);
+                    if (retired != null)
+                    {
+                        _ = RetireAccountServiceAsync(retired);
+                    }
+                }
+            }
+
+        }
+
+        private static void ValidateOAuthLogin(Account account, OAuth2Data data)
+        {
+            if (account.Id <= 0)
+            {
+                throw new ArgumentException("Accepting an OAuth login requires a positive saved account ID.", nameof(account));
+            }
+            if (data == null || string.IsNullOrWhiteSpace(data.AuthAssistantId) || string.IsNullOrWhiteSpace(data.RefreshToken))
+            {
+                throw new ArgumentException("Accepting an OAuth login requires complete authorization data.", nameof(account));
+            }
         }
 
         private void UpdateSchedulerInterval(Account account)
@@ -802,13 +1997,21 @@ namespace Tuvi.Core.Impl
                 return;
             }
             var interval = TimeSpan.FromMinutes(account.SynchronizationInterval).TotalMilliseconds;
-            if (AccountSchedulers.TryGetValue(account.Email, out SchedulerWithTimer scheduler))
+            lock (_lifecycleLock)
             {
-                scheduler.Interval = interval;
-            }
-            else
-            {
-                AddAndStartAccountScheduler(account);
+                CheckDisposed();
+                if (AccountSchedulers.TryGetValue(account.Email, out var registration))
+                {
+                    if (registration.AccountId != account.Id)
+                    {
+                        throw new AccountIsNotExistInDatabaseException();
+                    }
+                    registration.Scheduler.Interval = interval;
+                }
+                else
+                {
+                    AddAndStartAccountScheduler(account);
+                }
             }
         }
 
@@ -827,38 +2030,147 @@ namespace Tuvi.Core.Impl
         private async Task RestoreMessagesAsync(EmailAddress email, IReadOnlyList<FolderMessagesBackupContainer> messagesHolder, CancellationToken cancellationToken = default)
         {
             var account = await GetAccountAsync(email, cancellationToken).ConfigureAwait(false);
-            var accountService = GetAccountService(account);
-            foreach (var messages in messagesHolder)
+            await RunAccountServiceAsync(email, account.Id, async accountService =>
             {
-                var folder = account.FoldersStructure.FirstOrDefault(x => x.HasSameName(messages.FolderFullName));
-                if (folder is null)
+                foreach (var messages in messagesHolder)
                 {
-                    // TODO: discuss what should we do in this case
-                    continue; // skip unknown folder
+                    var folder = account.FoldersStructure.FirstOrDefault(x => x.HasSameName(messages.FolderFullName));
+                    if (folder is null)
+                    {
+                        continue;
+                    }
+                    await accountService.RestoreMessagesAsync(folder, messages.Messages, cancellationToken).ConfigureAwait(false);
                 }
-                await accountService.RestoreMessagesAsync(folder, messages.Messages, cancellationToken).ConfigureAwait(false);
-            }
+            }, cancellationToken).ConfigureAwait(false);
         }
 
         public void Dispose()
         {
-            if (_isDisposed)
+            BeginDispose().GetAwaiter().GetResult();
+        }
+
+        internal Task BeginDispose()
+        {
+            TaskCompletionSource<bool> completion;
+            SchedulerStop[] stops;
+            Task reset;
+            Task[] operations;
+            lock (_lifecycleLock)
             {
-                return;
+                CheckShutdownReentryLocked();
+                if (_disposeCompletion != null)
+                {
+                    return _disposeCompletion;
+                }
+                _isDisposed = true;
+                completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _disposeCompletion = completion.Task;
+                reset = _applicationResetCompletion;
+                operations = GetAcceptedAccountOperationsLocked();
+                stops = reset == null
+                    ? PrepareAllSchedulerStopsLocked()
+                    : Array.Empty<SchedulerStop>();
             }
-            foreach (var accountScheduler in AccountSchedulers)
+            _ = CompleteDisposeAsync(reset, stops, operations, completion);
+            return completion.Task;
+        }
+
+        private void CheckShutdownReentryLocked()
+        {
+            CheckLifecycleReentryLocked();
+            var deletion = _executingAccountDeletion.Value;
+            if (deletion != null && _accountDeletions.TryGetValue(deletion.Email, out var active) && ReferenceEquals(deletion, active))
             {
-                accountScheduler.Value.Cancel();
+                throw new InvalidOperationException("An active account deletion must request reset or disposal through the core owner and return.");
             }
-            var tasks = AccountSchedulers.Select(x => x.Value.GetActionTask()).ToList();
-            Task.WhenAll(tasks).Wait();
-            foreach (var accountScheduler in AccountSchedulers)
+            var additions = _executingAccountAdditions.Value;
+            if (additions != null && additions.Any(addition => _accountAdditions.Values.Any(x => ReferenceEquals(x, addition))))
             {
-                accountScheduler.Value.Dispose();
+                throw new InvalidOperationException("An active account addition must request reset or disposal through the core owner and return.");
             }
-            CredentialsManager.Dispose();
-            DataStorage.Dispose();
-            _isDisposed = true;
+        }
+
+        private Task[] GetAcceptedAccountOperationsLocked()
+        {
+            return _accountAdditions.Values.Select(x => (Task)x.Task)
+                .Concat(_accountUpdates.Values.Select(x => x.Completion.Task))
+                .Concat(_accountDeletions.Values.Select(x => x.Completion.Task)).ToArray();
+        }
+
+        private async Task CompleteAccountWorkAsync(SchedulerStop[] stops, Task[] operations, List<Exception> failures)
+        {
+            try
+            {
+                await StopSchedulersAsync(stops).ConfigureAwait(false);
+            }
+#pragma warning disable CA1031 // A stop failure must not skip accepted work or mailbox cleanup.
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                failures.Add(ex);
+            }
+            await Task.WhenAll(operations).ConfigureAwait(false);
+            try
+            {
+                await CloseAccountServicesAsync().ConfigureAwait(false);
+            }
+#pragma warning disable CA1031 // Every mailbox must finish before storage and credentials close.
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                failures.Add(ex);
+            }
+        }
+
+        private async Task CompleteDisposeAsync(Task reset, SchedulerStop[] stops, Task[] operations, TaskCompletionSource<bool> completion)
+        {
+            var failures = new List<Exception>();
+            TryCleanup(StopContactNotifications, failures);
+            if (reset != null)
+            {
+                try
+                {
+                    await reset.ConfigureAwait(false);
+                }
+#pragma warning disable CA1031 // An accepted reset retains its own failure.
+                catch (Exception)
+                {
+                }
+#pragma warning restore CA1031
+            }
+            await CompleteAccountWorkAsync(stops, operations, failures).ConfigureAwait(false);
+            TryCleanup(_credentialsManager.Dispose, failures);
+            TryCleanup(DataStorage.Dispose, failures);
+            var failure = GetFailure(failures);
+            if (failure == null)
+            {
+                completion.TrySetResult(true);
+            }
+            else
+            {
+                try
+                {
+                    this.Log().LogError(failure, "An error occurred while disposing the core");
+                }
+                finally
+                {
+                    completion.TrySetException(failure);
+                }
+            }
+        }
+
+        private static void TryCleanup(Action cleanup, List<Exception> failures)
+        {
+            try
+            {
+                cleanup();
+            }
+#pragma warning disable CA1031 // Every owned resource must receive a cleanup attempt.
+            catch (Exception ex)
+#pragma warning restore CA1031
+            {
+                failures.Add(ex);
+            }
         }
 
         public Task<IEnumerable<Contact>> GetContactsAsync(CancellationToken cancellationToken = default)
@@ -899,7 +2211,7 @@ namespace Tuvi.Core.Impl
             {
                 await DataStorage.SetContactAvatarAsync(contactEmail, avatarBytes, avatarWidth, avatarHeight, cancellationToken).ConfigureAwait(false);
                 var contact = await DataStorage.GetContactAsync(contactEmail, cancellationToken).ConfigureAwait(false);
-                ContactChanged?.Invoke(this, new ContactChangedEventArgs(contact));
+                RaiseContactNotification(ContactChanged, this, new ContactChangedEventArgs(contact));
             }
         }
 
@@ -909,7 +2221,7 @@ namespace Tuvi.Core.Impl
             if (await DataStorage.ExistsContactWithEmailAddressAsync(contactEmail, cancellationToken).ConfigureAwait(false))
             {
                 await DataStorage.RemoveContactAsync(contactEmail, cancellationToken).ConfigureAwait(false);
-                ContactDeleted?.Invoke(this, new ContactDeletedEventArgs(contactEmail));
+                RaiseContactNotification(ContactDeleted, this, new ContactDeletedEventArgs(contactEmail));
             }
         }
 
@@ -936,9 +2248,7 @@ namespace Tuvi.Core.Impl
             {
                 throw new ArgumentNullException(nameof(folder));
             }
-            // ensure that we cashed account service
-            await GetAccountServiceAsync(folder.Account.Email, cancellationToken).ConfigureAwait(false);
-            var compositeFolder = new CompositeFolder(new List<Folder>() { folder }, GetAccountService);
+            var compositeFolder = new CompositeFolder(new List<Folder>() { folder }, RunAccountServiceAsync);
             return await GetFolderEarlierMessagesAsync(compositeFolder, count, lastMessage, cancellationToken).ConfigureAwait(false);
         }
 
@@ -988,6 +2298,10 @@ namespace Tuvi.Core.Impl
             {
                 //ignore
             }
+            catch (DataBaseResetException)
+            {
+                // Storage reset interrupted loading earlier messages.
+            }
 
             return messages;
         }
@@ -1016,15 +2330,14 @@ namespace Tuvi.Core.Impl
         public async Task DeleteMessagesAsync(IReadOnlyList<Message> messages, CancellationToken cancellationToken)
         {
             CheckDisposed();
-            // group messages by Folder
-            var messageByFolder = messages.GroupBy(x => x.FolderId);
+            var messageByFolder = messages.GroupBy(x => (x.Folder.AccountId, x.FolderId));
 
             foreach (var group in messageByFolder)
             {
                 var message = group.First();
                 var folder = message.Folder;
-                var accountService = await GetAccountServiceAsync(folder.Account.Email, cancellationToken).ConfigureAwait(true);
-                await accountService.DeleteMessagesAsync(folder, group.ToList(), cancellationToken).ConfigureAwait(true);
+                var binding = new AccountFolder(folder, RunAccountServiceAsync, group.Key.AccountId);
+                await binding.ExecuteAsync(service => service.DeleteMessagesAsync(folder, group.ToList(), cancellationToken), cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -1090,8 +2403,8 @@ namespace Tuvi.Core.Impl
             {
                 throw new ArgumentNullException(nameof(message));
             }
-            var accountService = GetAccountService(message.Folder);
-            return accountService.GetMessageBodyHighPriorityAsync(message, cancellationToken);
+            var binding = new AccountFolder(message.Folder, RunAccountServiceAsync);
+            return binding.ExecuteAsync(service => service.GetMessageBodyHighPriorityAsync(message, cancellationToken), cancellationToken);
         }
 
         public Task<Message> GetMessageBodyAsync(Message message, CancellationToken cancellationToken)
@@ -1101,8 +2414,8 @@ namespace Tuvi.Core.Impl
             {
                 throw new ArgumentNullException(nameof(message));
             }
-            var accountService = GetAccountService(message.Folder);
-            return accountService.GetMessageBodyAsync(message, cancellationToken);
+            var binding = new AccountFolder(message.Folder, RunAccountServiceAsync);
+            return binding.ExecuteAsync(service => service.GetMessageBodyAsync(message, cancellationToken), cancellationToken);
         }
 
         public async Task SendMessageAsync(Message message, bool encrypt, bool sign, CancellationToken cancellationToken)
@@ -1117,9 +2430,50 @@ namespace Tuvi.Core.Impl
                 throw new ArgumentException($"{nameof(message.From)} property should contain at least on address", nameof(message));
             }
 
-            var subAddresses = SplitAddress(message);
-            var tasks = subAddresses.Select(x => GetAccountService(x).SendMessageAsync(message, encrypt, sign, cancellationToken));
-            await Task.WhenAll(tasks).ConfigureAwait(false);
+            if (message.Id > 0)
+            {
+                if (message.Folder == null || message.Folder.AccountId <= 0 || message.Folder.Account?.Email == null)
+                {
+                    throw new AccountIsNotExistInDatabaseException();
+                }
+                var binding = new AccountFolder(message.Folder, RunAccountServiceAsync);
+                await binding.ExecuteAsync(owner => SendMessageRoutesAsync(message, encrypt, sign, owner, binding.Email, cancellationToken), cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                await SendMessageRoutesAsync(message, encrypt, sign, null, null, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        private async Task SendMessageRoutesAsync(Message message, bool encrypt, bool sign,
+            IAccountService draftOwner, EmailAddress ownerEmail, CancellationToken cancellationToken)
+        {
+            var routes = new List<(EmailAddress Email, OwnedAccountService.Operation Operation)>();
+            try
+            {
+                foreach (var email in SplitAddress(message))
+                {
+                    var operation = draftOwner != null && email.Equals(ownerEmail)
+                        ? null
+                        : await PrepareAccountServiceOperationAsync(email, 0, cancellationToken).ConfigureAwait(false);
+                    routes.Add((email, operation));
+                }
+                var tasks = routes.Select(route => route.Operation == null
+                    ? ((AccountService)draftOwner).SendMessageTransportAsync(message, encrypt, sign, cancellationToken)
+                    : route.Operation.RunAsync(service => ((AccountService)service).SendMessageTransportAsync(message, encrypt, sign, cancellationToken)));
+                await Task.WhenAll(tasks).ConfigureAwait(false);
+                if (routes.Count != 0 && draftOwner != null)
+                {
+                    await draftOwner.PermanentDeleteMessageAsync(message, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                foreach (var route in routes)
+                {
+                    route.Operation?.Dispose();
+                }
+            }
         }
 
         private static IReadOnlyList<EmailAddress> SplitAddress(Message message)
@@ -1165,75 +2519,118 @@ namespace Tuvi.Core.Impl
                 throw new ArgumentNullException(nameof(message));
             }
 
-            var accountService = await GetAccountServiceAsync(account.Email, cancellationToken).ConfigureAwait(false);
-            return await accountService.CreateDraftMessageAsync(message, cancellationToken).ConfigureAwait(false);
+            if (account.Id <= 0)
+            {
+                throw new AccountIsNotExistInDatabaseException();
+            }
+            return await RunAccountServiceAsync(account.Email, account.Id,
+                service => service.CreateDraftMessageAsync(message, cancellationToken), cancellationToken).ConfigureAwait(false);
         }
 
-        public async Task<Message> UpdateDraftMessageAsync(uint id, Message message, CancellationToken cancellationToken)
+        public Task<Message> UpdateDraftMessageAsync(uint id, Message message, CancellationToken cancellationToken)
         {
             CheckDisposed();
             Debug.Assert(message != null);
             Debug.Assert(message.From.Count > 0);
-            var accountService = await GetAccountServiceAsync(message.Folder.Account.Email, cancellationToken).ConfigureAwait(false);
-            return await accountService.UpdateDraftMessageAsync(id, message, cancellationToken).ConfigureAwait(false);
+            var binding = new AccountFolder(message.Folder, RunAccountServiceAsync);
+            return binding.ExecuteAsync(service => service.UpdateDraftMessageAsync(id, message, cancellationToken), cancellationToken);
         }
 
         delegate Task MessageCommandAsync(IAccountService accountService, IEnumerable<Message> messages, CancellationToken cancellationToken);
         private async Task ApplyMessageCommandAsync(IEnumerable<Message> messages, MessageCommandAsync command, CancellationToken cancellationToken)
         {
             CheckDisposed();
-            foreach (var groupMessages in messages.GroupBy(message => GetAccountService(message.Folder)))
+            foreach (var groupMessages in messages.GroupBy(message => message.Folder.AccountId))
             {
-                if (groupMessages.Key is null)
-                {
-                    // folders were deleted, skip them
-                    continue;
-                }
-                var accountService = groupMessages.Key;
-                await command(accountService, groupMessages, cancellationToken).ConfigureAwait(true);
+                var binding = new AccountFolder(groupMessages.First().Folder, RunAccountServiceAsync, groupMessages.Key);
+                await binding.ExecuteAsync(service => command(service, groupMessages, cancellationToken), cancellationToken).ConfigureAwait(false);
             }
         }
 
-        private IAccountService GetAccountService(Folder folder)
+        private Task RunAccountServiceAsync(AccountFolder binding, Func<IAccountService, Task> action, CancellationToken cancellationToken)
         {
-            IAccountService accountService;
-            if (FolderToAccountMapping.TryGetValue(folder, out accountService))
-            {
-                return accountService;
-            }
-            accountService = GetAccountService(folder.Account.Email);
-            FolderToAccountMapping.AddOrReplace(folder, accountService);
-            return accountService;
+            return RunAccountServiceAsync(binding.Email, binding.AccountId, action, cancellationToken);
         }
-        private IAccountService GetAccountService(EmailAddress email)
+
+        private async Task RunAccountServiceAsync(EmailAddress email, int accountId, Func<IAccountService, Task> action, CancellationToken cancellationToken)
         {
-            if (AccountServiceCache.TryGetValue(email, out var accountService))
+            using (var operation = await PrepareAccountServiceOperationAsync(email, accountId, cancellationToken).ConfigureAwait(false))
             {
-                return accountService;
+                await operation.RunAsync(action).ConfigureAwait(false);
             }
-            Debug.Assert(email != null);
-            return null;
         }
+
+        private async Task<T> RunAccountServiceAsync<T>(EmailAddress email, int accountId, Func<IAccountService, Task<T>> action, CancellationToken cancellationToken)
+        {
+            T result = default;
+            await RunAccountServiceAsync(email, accountId, async service =>
+            {
+                result = await action(service).ConfigureAwait(false);
+            }, cancellationToken).ConfigureAwait(false);
+            return result;
+        }
+
+        private async Task<OwnedAccountService.Operation> PrepareAccountServiceOperationAsync(EmailAddress email, int accountId, CancellationToken cancellationToken)
+        {
+            var prepared = (OwnedAccountService)await GetAccountServiceAsync(email, accountId, cancellationToken).ConfigureAwait(false);
+            return await AdmitAccountServiceAsync(email, prepared.AccountId, cancellationToken).ConfigureAwait(false);
+        }
+
+        private async Task<OwnedAccountService.Operation> AdmitAccountServiceAsync(EmailAddress email, int accountId, CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                Task change;
+                lock (_lifecycleLock)
+                {
+                    CheckDisposed();
+                    if (accountId <= 0 || email == null)
+                    {
+                        throw new AccountIsNotExistInDatabaseException();
+                    }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    CheckSchedulerRegistrationLocked(email);
+                    change = GetIncomingSourceChangeLocked(email, accountId);
+                    if (change == null && AccountServiceCache.TryGetValue(email, out var service))
+                    {
+                        if (service.AccountId != accountId)
+                        {
+                            throw new AccountIsNotExistInDatabaseException();
+                        }
+                        if (!service.IsClosing)
+                        {
+                            return service.Admit();
+                        }
+                    }
+                }
+                if (change != null)
+                {
+                    await WaitForCompletionAsync(change, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+                await GetAccountServiceAsync(email, accountId, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
 
         public async Task MoveMessagesAsync(IReadOnlyList<Message> messages, CompositeFolder targetFolder, CancellationToken cancellationToken)
         {
             CheckDisposed();
-            // group messages by Folder
-            var messageByFolder = messages.GroupBy(x => x.FolderId);
+            var messageByFolder = messages.GroupBy(x => (x.Folder.AccountId, x.FolderId));
 
             foreach (var group in messageByFolder)
             {
                 var message = group.First();
                 var folder = message.Folder;
-                var accountService = await GetAccountServiceAsync(folder.Account.Email, cancellationToken).ConfigureAwait(true);
-
-                var target = targetFolder?.Folders.FirstOrDefault(x => x.AccountId == folder.AccountId);
-                await accountService.MoveMessagesAsync(folder, target, group.ToList(), cancellationToken).ConfigureAwait(true);
+                var binding = new AccountFolder(folder, RunAccountServiceAsync, group.Key.AccountId);
+                var target = targetFolder?.Children.FirstOrDefault(x => x.AccountId == binding.AccountId)?.Folder;
+                await binding.ExecuteAsync(service => service.MoveMessagesAsync(folder, target, group.ToList(), cancellationToken), cancellationToken).ConfigureAwait(false);
             }
         }
 
         public IAIAgentsStorage GetAIAgentsStorage()
         {
+            CheckDisposed();
             return DataStorage;
         }
 
@@ -1257,8 +2654,8 @@ namespace Tuvi.Core.Impl
                 throw new ArgumentException("Folder name cannot be empty", nameof(folderName));
             }
 
-            var accountService = await GetAccountServiceAsync(accountEmail, cancellationToken).ConfigureAwait(false);
-            var newFolder = await accountService.CreateFolderAsync(folderName, cancellationToken).ConfigureAwait(false);
+            var newFolder = await RunAccountServiceAsync(accountEmail, 0,
+                service => service.CreateFolderAsync(folderName, cancellationToken), cancellationToken).ConfigureAwait(false);
 
             FolderCreated?.Invoke(this, new FolderCreatedEventArgs(newFolder, accountEmail));
 
@@ -1279,8 +2676,13 @@ namespace Tuvi.Core.Impl
                 throw new ArgumentNullException(nameof(folder));
             }
 
-            var accountService = await GetAccountServiceAsync(accountEmail, cancellationToken).ConfigureAwait(false);
-            await accountService.DeleteFolderAsync(folder, cancellationToken).ConfigureAwait(false);
+            int accountId = folder.AccountId;
+            if (accountId <= 0)
+            {
+                throw new AccountIsNotExistInDatabaseException();
+            }
+            await RunAccountServiceAsync(accountEmail, accountId,
+                service => service.DeleteFolderAsync(folder, cancellationToken), cancellationToken).ConfigureAwait(false);
 
             FolderDeleted?.Invoke(this, new FolderDeletedEventArgs(folder, accountEmail));
         }
@@ -1304,9 +2706,14 @@ namespace Tuvi.Core.Impl
                 throw new ArgumentException("Folder name cannot be empty", nameof(newName));
             }
 
-            var accountService = await GetAccountServiceAsync(accountEmail, cancellationToken).ConfigureAwait(false);
+            int accountId = folder.AccountId;
+            if (accountId <= 0)
+            {
+                throw new AccountIsNotExistInDatabaseException();
+            }
             var oldName = folder.FullName;
-            var renamedFolder = await accountService.RenameFolderAsync(folder, newName, cancellationToken).ConfigureAwait(false);
+            var renamedFolder = await RunAccountServiceAsync(accountEmail, accountId,
+                service => service.RenameFolderAsync(folder, newName, cancellationToken), cancellationToken).ConfigureAwait(false);
 
             FolderRenamed?.Invoke(this, new FolderRenamedEventArgs(renamedFolder, accountEmail, oldName));
 

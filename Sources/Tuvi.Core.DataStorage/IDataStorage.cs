@@ -38,31 +38,40 @@ namespace Tuvi.Core.DataStorage
         Task AddAccountAsync(Account accountData, CancellationToken cancellationToken = default);
 
         /// <summary>
-        /// Delete account from storage.
+        /// Delete the account and all of its ordinary and decentralized history in one transaction.
         /// </summary>
         /// <exception cref="DataBaseException"/>
         /// <exception cref="NoCollectionException"/>
+        /// <exception cref="AccountDeletionCommittedException">Deletion committed but a contact notification failed.</exception>
         Task DeleteAccountAsync(Account accountData, CancellationToken cancellationToken = default);
 
         /// <summary>
-        /// Delete account with <paramref name="email"/> from storage.
+        /// Delete the account with <paramref name="accountEmail"/> and all of its history in one transaction.
         /// </summary>
         /// <exception cref="DataBaseException"/>
         /// <exception cref="NoCollectionException"/>
-        /// <exception cref="NoCollectionException"/>
+        /// <exception cref="AccountDeletionCommittedException">Deletion committed but a contact notification failed.</exception>
         Task DeleteAccountByEmailAsync(EmailAddress accountEmail, CancellationToken cancellationToken = default);
 
         /// <summary>
-        /// Update account and Auth data in storage if it exist.
+        /// Update account and authorization data, validating a nonzero account ID before writing.
         /// </summary>
         /// <exception cref="DataBaseException"/>
+        /// <exception cref="AccountIsNotExistInDatabaseException"/>
         Task UpdateAccountAuthAsync(Account accountData, CancellationToken cancellationToken = default);
 
         /// <summary>
-        /// Update account in storage if it exist.
+        /// Update account fields without changing authorization, validating a supplied nonzero account ID.
         /// </summary>
         /// <exception cref="DataBaseException"/>
         Task UpdateAccountAsync(Account accountData, CancellationToken cancellationToken = default);
+
+        /// <summary>
+        /// Save a rotated OAuth refresh token only while its account, assistant and previous token still match.
+        /// An already persisted result also succeeds; a superseded authorization returns false.
+        /// </summary>
+        Task<bool> TryUpdateOAuthRefreshTokenAsync(int accountId, string authAssistantId, string expectedRefreshToken,
+            string refreshToken, CancellationToken cancellationToken = default);
 
         /// <summary>
         /// Update account folder structure in storage if it exist.
@@ -239,6 +248,10 @@ namespace Tuvi.Core.DataStorage
         /// <exception cref="DataBaseException"/>
         Task DeleteFolderAsync(EmailAddress accountEmail, string folder, CancellationToken cancellationToken = default);
 
+        /// <summary>Delete folder messages only if the account still has the expected ID.</summary>
+        /// <exception cref="AccountIsNotExistInDatabaseException"/>
+        Task DeleteFolderAsync(Account account, string folder, CancellationToken cancellationToken = default);
+
         /// <summary>
         /// Update folder path for messages when a folder is renamed.
         /// </summary>
@@ -312,6 +325,7 @@ namespace Tuvi.Core.DataStorage
         /// <param name="contact">Contact to add</param>
         /// <param name="cancellationToken"></param>
         /// <returns>True if <paramref name="contact"/> was successfully added and False if <paramref name="contact"/> already exists or exception occured</returns>
+        /// <exception cref="DataBaseResetException">Storage access has permanently ended because of reset.</exception>
         Task<bool> TryAddContactAsync(Contact contact, CancellationToken cancellationToken);
 
         /// <summary>

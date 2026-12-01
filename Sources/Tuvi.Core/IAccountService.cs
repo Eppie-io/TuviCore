@@ -38,6 +38,8 @@ namespace Tuvi.Core
         /// <param name="message">Message to send</param>
         /// <param name="encrypt">protect message by encryption</param>
         /// <param name="sign">protect content from being tampered with digital signature</param> 
+        /// <remarks>A saved draft must belong to this account. A new message does not require a folder.</remarks>
+        /// <exception cref="AccountIsNotExistInDatabaseException">The saved draft belongs to another account record.</exception>
         /// <exception cref="NoSecretKeyException"/>
         /// <exception cref="NoPublicKeyException"/>
         /// <exception cref="MessageEncryptionException"/>
