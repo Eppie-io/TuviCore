@@ -484,7 +484,7 @@ namespace Tuvi.Core.Impl.CredentialsManagement
                         if (!string.Equals(previousRefreshToken, result.refreshToken, StringComparison.Ordinal))
                         {
                             bool persisted = await _storage.TryUpdateOAuthRefreshTokenAsync(selected.AccountId, selected.MailService,
-                                previousRefreshToken, result.refreshToken, cancellationToken).ConfigureAwait(false);
+                                previousRefreshToken, result.refreshToken, CancellationToken.None).ConfigureAwait(false);
                             if (!persisted)
                             {
                                 var current = await _storage.GetAccountAsync(selected.Email, cancellationToken).ConfigureAwait(false);
