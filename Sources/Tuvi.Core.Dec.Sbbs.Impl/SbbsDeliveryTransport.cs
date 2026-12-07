@@ -19,6 +19,7 @@
 using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Tuvi.Core.DataStorage;
@@ -59,6 +60,12 @@ namespace Tuvi.Core.Dec.Sbbs.Impl
         private static readonly Action<ILogger, Exception?> EnqueueWarning = LoggerMessage.Define(LogLevel.Warning, new EventId(1, "SbbsEnqueueAfterHttps"), "HTTPS publication succeeded; optional SBBS enqueue failed.");
         private static readonly Action<ILogger, Exception?> ListWarning = LoggerMessage.Define(LogLevel.Warning, new EventId(2, "WebIndexUnavailable"), "HTTPS discovery is unavailable; reading the existing reference journal.");
         private sealed record SbbsReference(int Version, string EnvelopeHash);
+
+        [JsonSerializable(typeof(SbbsReference), GenerationMode = JsonSourceGenerationMode.Serialization)]
+        private sealed partial class SbbsJsonContext : JsonSerializerContext
+        {
+        }
+
         private sealed class AccountState(Account account)
         {
             internal Account Account { get; } = account;
@@ -189,7 +196,8 @@ namespace Tuvi.Core.Dec.Sbbs.Impl
                 try
                 {
                     var address = owner._address(recipientPublicKey);
-                    byte[] reference = JsonSerializer.SerializeToUtf8Bytes(new SbbsReference(1, envelopeHash));
+                    byte[] reference = JsonSerializer.SerializeToUtf8Bytes(
+                        new SbbsReference(1, envelopeHash), SbbsJsonContext.Default.SbbsReference);
                     try
                     {
                         operation.Token.ThrowIfCancellationRequested();
