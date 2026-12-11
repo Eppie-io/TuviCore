@@ -47,6 +47,7 @@ namespace Tuvi.Core.Tests
         {
             // Arrange
             var accountsList = new List<Account>() { TestAccountInfo.GetAccount() };
+            accountsList[0].Id = 1;
             var securityManagerMock = InitMockSecurityManager();
             var mailBoxFactoryMock = new Mock<IMailBoxFactory>();
             var mailServerTesterMock = new Mock<IMailServerTester>();
@@ -75,7 +76,7 @@ namespace Tuvi.Core.Tests
                 .ReturnsAsync(new Folder("INBOX", FolderAttributes.Inbox));
             mailBoxMock.Setup(m => m.HasFolderCounters).Returns(true);
 
-            dataStorageMock.Setup(d => d.DeleteFolderAsync(It.IsAny<EmailAddress>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            dataStorageMock.Setup(d => d.DeleteFolderAsync(It.IsAny<Account>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
                 .Returns(Task.CompletedTask);
 
             mailBoxFactoryMock.Setup(f => f.CreateMailBox(It.IsAny<Account>()))
@@ -102,7 +103,7 @@ namespace Tuvi.Core.Tests
             Assert.That(eventArgs.Folder.FullName, Is.EqualTo("TestFolder"));
             Assert.That(eventArgs.AccountEmail, Is.EqualTo(accountsList[0].Email));
             mailBoxMock.Verify(m => m.DeleteFolderAsync(testFolder, It.IsAny<CancellationToken>()), Times.Once);
-            dataStorageMock.Verify(d => d.DeleteFolderAsync(accountsList[0].Email, testFolder.FullName, It.IsAny<CancellationToken>()), Times.Once);
+            dataStorageMock.Verify(d => d.DeleteFolderAsync(accountsList[0], testFolder.FullName, It.IsAny<CancellationToken>()), Times.Once);
         }
 
         [Test]
@@ -182,6 +183,7 @@ namespace Tuvi.Core.Tests
         {
             // Arrange
             var accountsList = new List<Account>() { TestAccountInfo.GetAccount() };
+            accountsList[0].Id = 1;
             var securityManagerMock = InitMockSecurityManager();
             var mailBoxFactoryMock = new Mock<IMailBoxFactory>();
             var mailServerTesterMock = new Mock<IMailServerTester>();
@@ -215,7 +217,7 @@ namespace Tuvi.Core.Tests
                 .ReturnsAsync(new Folder("INBOX", FolderAttributes.Inbox));
             mailBoxMock.Setup(m => m.HasFolderCounters).Returns(true);
 
-            dataStorageMock.Setup(d => d.DeleteFolderAsync(It.IsAny<EmailAddress>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            dataStorageMock.Setup(d => d.DeleteFolderAsync(It.IsAny<Account>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
                 .Returns(Task.CompletedTask);
 
             mailBoxFactoryMock.Setup(f => f.CreateMailBox(It.IsAny<Account>()))
@@ -268,7 +270,7 @@ namespace Tuvi.Core.Tests
             dataStorageMock.Setup(a => a.GetAccountAsync(It.IsAny<EmailAddress>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(protonAccount);
 
-            var testFolder = new Folder("TestFolder", FolderAttributes.None);
+            var testFolder = new Folder("TestFolder", FolderAttributes.None) { Account = protonAccount };
 
             mailBoxMock.Setup(m => m.DeleteFolderAsync(It.IsAny<Folder>(), It.IsAny<CancellationToken>()))
                 .ThrowsAsync(new NotSupportedException("Proton Mail does not support folder deletion."));
@@ -326,7 +328,7 @@ namespace Tuvi.Core.Tests
             dataStorageMock.Setup(a => a.GetAccountAsync(It.IsAny<EmailAddress>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync(decAccount);
 
-            var testFolder = new Folder("TestFolder", FolderAttributes.None);
+            var testFolder = new Folder("TestFolder", FolderAttributes.None) { Account = decAccount };
 
             mailBoxMock.Setup(m => m.DeleteFolderAsync(It.IsAny<Folder>(), It.IsAny<CancellationToken>()))
                 .ThrowsAsync(new NotSupportedException("DEC protocol does not support folder deletion."));
@@ -359,6 +361,7 @@ namespace Tuvi.Core.Tests
         {
             // Arrange
             var accountsList = new List<Account>() { TestAccountInfo.GetAccount() };
+            accountsList[0].Id = 1;
             var securityManagerMock = InitMockSecurityManager();
             var mailBoxFactoryMock = new Mock<IMailBoxFactory>();
             var mailServerTesterMock = new Mock<IMailServerTester>();
@@ -391,13 +394,13 @@ namespace Tuvi.Core.Tests
                 decStorageClient.Object);
 
             // Test each special folder type
-            var inboxFolder = new Folder("INBOX", FolderAttributes.Inbox);
-            var sentFolder = new Folder("Sent", FolderAttributes.Sent);
-            var trashFolder = new Folder("Trash", FolderAttributes.Trash);
-            var draftFolder = new Folder("Drafts", FolderAttributes.Draft);
-            var junkFolder = new Folder("Spam", FolderAttributes.Junk);
-            var importantFolder = new Folder("Important", FolderAttributes.Important);
-            var allFolder = new Folder("All", FolderAttributes.All);
+            var inboxFolder = new Folder("INBOX", FolderAttributes.Inbox) { Account = accountsList[0] };
+            var sentFolder = new Folder("Sent", FolderAttributes.Sent) { Account = accountsList[0] };
+            var trashFolder = new Folder("Trash", FolderAttributes.Trash) { Account = accountsList[0] };
+            var draftFolder = new Folder("Drafts", FolderAttributes.Draft) { Account = accountsList[0] };
+            var junkFolder = new Folder("Spam", FolderAttributes.Junk) { Account = accountsList[0] };
+            var importantFolder = new Folder("Important", FolderAttributes.Important) { Account = accountsList[0] };
+            var allFolder = new Folder("All", FolderAttributes.All) { Account = accountsList[0] };
 
             // Act & Assert
             Func<Task> inbox = async () => await core.DeleteFolderAsync(accountsList[0].Email, inboxFolder).ConfigureAwait(false);

@@ -236,15 +236,23 @@ namespace Tuvi.Core.DataStorage.Impl
         public event EventHandler<ContactChangedEventArgs> ContactChanged;
         public event EventHandler<ContactDeletedEventArgs> ContactDeleted;
 
-        public DataStorage(string filePath)
-            : base(filePath)
+        public DataStorage(string filePath, SemaphoreSlim operationGate = null)
+            : base(filePath, operationGate)
         {
 
         }
 
-        ~DataStorage()
+        protected override void InvalidateCaches()
         {
-            Dispose(false);
+            base.InvalidateCaches();
+            lock (_emailAddressDataCache)
+            {
+                _emailAddressDataCache.Clear();
+            }
+            lock (_emailAddressesCache2)
+            {
+                _emailAddressesCache2.Clear();
+            }
         }
 
         public void RaiseContactAddedEvent(Contact contact)
@@ -362,16 +370,15 @@ namespace Tuvi.Core.DataStorage.Impl
             }
         }
 
-        public async Task AddAccountAsync(Account accountData, CancellationToken cancellationToken)
+        public Task AddAccountAsync(Account accountData, CancellationToken cancellationToken)
         {
-            if (await ExistsAccountWithEmailAddressAsync(accountData.Email, cancellationToken).ConfigureAwait(false))
-            {
-                throw new AccountAlreadyExistInDatabaseException();
-            }
-
-            await WriteDatabaseAsync((db, ct) =>
+            return WriteDatabaseAsync((db, ct) =>
             {
                 var connection = db.Connection;
+                if (ExistsAccountWithEmailAddress(connection, accountData.Email))
+                {
+                    throw new AccountAlreadyExistInDatabaseException();
+                }
                 connection.Insert(accountData);
                 int accountId = GetLastRowId(connection);
 
@@ -383,7 +390,7 @@ namespace Tuvi.Core.DataStorage.Impl
                     connection.Update(accountData);
                 }
 
-            }, cancellationToken).ConfigureAwait(false);
+            }, cancellationToken);
         }
 
         private int InsertOrUpdateEmailAddress(SQLiteConnection connection, EmailAddress email)
@@ -405,21 +412,46 @@ namespace Tuvi.Core.DataStorage.Impl
 
         public Task DeleteAccountAsync(Account accountData, CancellationToken cancellationToken)
         {
-            return DeleteAccountByEmailAsync(accountData.Email, cancellationToken);
+            return DeleteAccountAsync(accountData.Email, accountData.Id, cancellationToken);
         }
 
         public Task DeleteAccountByEmailAsync(EmailAddress accountEmail, CancellationToken cancellationToken)
         {
+            return DeleteAccountAsync(accountEmail, 0, cancellationToken);
+        }
+
+        private Task DeleteAccountAsync(EmailAddress accountEmail, int accountId, CancellationToken cancellationToken)
+        {
             return WriteDatabaseAsync((db, ct) =>
             {
                 var connection = db.Connection;
-                var item = FindAccountStrict(connection, accountEmail);
+                var account = FindAccountStrict(connection, accountEmail, accountId);
+                DeleteAccount(db, account, ct);
+            }, accountDeletion: true, cancellationToken);
+        }
 
-                connection.Table<Folder>().Delete(x => x.AccountId == item.Id);
-                DeleteAccountAuthData(connection, item.Id);
-
-                connection.Delete(item);
-            }, cancellationToken);
+        private void DeleteAccount(DbConnection db, Account account, CancellationToken cancellationToken)
+        {
+            var connection = db.Connection;
+            var folders = connection.Table<Folder>().Where(x => x.AccountId == account.Id).ToList(cancellationToken);
+            foreach (var folder in folders)
+            {
+                var messages = connection.Table<Entities.Message>().Where(x => x.FolderId == folder.Id).ToList(cancellationToken);
+                foreach (var message in messages)
+                {
+                    DeleteMessage(db, message, updateUnreadAndTotal: true, cancellationToken);
+                }
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            connection.Execute("DELETE FROM DecMessage WHERE Path COLLATE BINARY = (? || COALESCE(FolderName, ''))",
+                CreatePath(account.Email, string.Empty));
+            connection.Execute("DELETE FROM ProtonMessageLabelV2 WHERE AccountId = ?", account.Id);
+            connection.Execute("DELETE FROM ProtonMessage WHERE AccountId = ?", account.Id);
+            connection.Execute("DELETE FROM ProtonMessageIdV3 WHERE AccountId = ?", account.Id);
+            connection.Execute("DELETE FROM ProtonLabelV3 WHERE AccountId = ?", account.Id);
+            connection.Table<Folder>().Delete(x => x.AccountId == account.Id);
+            DeleteAccountAuthData(connection, account.Id);
+            connection.Delete(account);
         }
 
         private static void DeleteAccountAuthData(SQLiteConnection connection, int accountId)
@@ -431,14 +463,12 @@ namespace Tuvi.Core.DataStorage.Impl
 
         public Task UpdateAccountAuthAsync(Account account, CancellationToken cancellationToken)
         {
+            var email = account.Email;
+            int accountId = account.Id;
             return WriteDatabaseAsync((db, ct) =>
             {
                 var connection = db.Connection;
-                var item = FindAccount(connection, account.Email);
-                if (item == null)
-                {
-                    return;
-                }
+                var item = FindAccountStrict(connection, email, accountId);
                 account.Id = item.Id;
 
                 AddAccountAuthData(connection, account.Id, account.AuthData);
@@ -449,10 +479,12 @@ namespace Tuvi.Core.DataStorage.Impl
 
         public Task UpdateAccountAsync(Account account, CancellationToken cancellationToken)
         {
+            var email = account.Email;
+            int accountId = account.Id;
             return WriteDatabaseAsync((db, ct) =>
             {
                 var connection = db.Connection;
-                var item = FindAccount(connection, account.Email);
+                var item = accountId == 0 ? FindAccount(connection, email) : FindAccountStrict(connection, email, accountId);
                 if (item == null)
                 {
                     return;
@@ -460,6 +492,41 @@ namespace Tuvi.Core.DataStorage.Impl
                 account.Id = item.Id;
                 connection.Update(account);
             }, cancellationToken);
+        }
+
+        public async Task<bool> TryUpdateOAuthRefreshTokenAsync(int accountId, string authAssistantId, string expectedRefreshToken,
+            string refreshToken, CancellationToken cancellationToken)
+        {
+            if (accountId <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(accountId));
+            }
+            if (authAssistantId == null)
+            {
+                throw new ArgumentNullException(nameof(authAssistantId));
+            }
+            if (expectedRefreshToken == null)
+            {
+                throw new ArgumentNullException(nameof(expectedRefreshToken));
+            }
+            if (refreshToken == null)
+            {
+                throw new ArgumentNullException(nameof(refreshToken));
+            }
+            bool persisted = false;
+            await WriteDatabaseAsync((db, ct) =>
+            {
+                var connection = db.Connection;
+                int changed = connection.Execute(
+                    "UPDATE OAuth2Data SET RefreshToken = ? WHERE AccountId = ? AND AuthAssistantId COLLATE BINARY = ? " +
+                    "AND RefreshToken COLLATE BINARY = ? AND EXISTS (SELECT 1 FROM Account WHERE Id = ?)",
+                    refreshToken, accountId, authAssistantId, expectedRefreshToken, accountId);
+                persisted = changed != 0 || connection.ExecuteScalar<int>(
+                    "SELECT COUNT(*) FROM OAuth2Data WHERE AccountId = ? AND AuthAssistantId COLLATE BINARY = ? " +
+                    "AND RefreshToken COLLATE BINARY = ? AND EXISTS (SELECT 1 FROM Account WHERE Id = ?)",
+                    accountId, authAssistantId, refreshToken, accountId) != 0;
+            }, cancellationToken).ConfigureAwait(false);
+            return persisted;
         }
 
         public Task UpdateAccountFolderStructureAsync(Account account, CancellationToken cancellationToken)
@@ -806,81 +873,57 @@ namespace Tuvi.Core.DataStorage.Impl
             return new LastMessageData(message.Folder.AccountId, message.Folder.Account, message.Id, message.Date);
         }
 
-        public async Task<List<DecMessage>> GetDecMessagesAsync(EmailAddress email, Folder folder, int count, CancellationToken cancellationToken)
+        public Task<List<DecMessage>> GetDecMessagesAsync(EmailAddress email, Folder folder, int count, CancellationToken cancellationToken)
         {
-            try
+            return ReadDatabaseAsync((connection, ct) =>
             {
                 var path = CreatePath(email, folder.FullName);
-                var query = Database.Table<DecMessage>().Where(x => x.Path == path)
-                                                        .OrderByDescending(x => x.Id);
+                var query = connection.Table<DecMessage>().Where(x => x.Path == path)
+                                                          .OrderByDescending(x => x.Id);
                 if (count != 0)
                 {
                     query = query.Take(count);
                 }
-                return await query.ToListAsync().ConfigureAwait(false);
-            }
-            catch (SQLiteException exp)
-            {
-                throw new DataBaseException(exp.Message, exp);
-            }
+                return query.ToList(ct);
+            }, cancellationToken);
         }
 
-        public async Task<DecMessage> GetDecMessageAsync(EmailAddress email, Folder folder, uint id, CancellationToken cancellationToken)
+        public Task<DecMessage> GetDecMessageAsync(EmailAddress email, Folder folder, uint id, CancellationToken cancellationToken)
         {
-            try
+            return ReadDatabaseAsync((connection, ct) =>
             {
                 var path = CreatePath(email, folder.FullName);
-
-                return await Database.FindAsync<DecMessage>(x => x.Path == path && x.Id == id).ConfigureAwait(false);
-            }
-            catch (SQLiteException exp)
-            {
-                throw new DataBaseException(exp.Message, exp);
-            }
+                return connection.Find<DecMessage>(x => x.Path == path && x.Id == id);
+            }, cancellationToken);
         }
 
         public async Task<DecMessage> UpdateDecMessageAsync(EmailAddress email, DecMessage message, CancellationToken cancellationToken)
         {
-            try
+            await WriteDatabaseAsync((db, ct) =>
             {
                 message.Path = CreatePath(email, message.FolderName);
-
-                await Database.UpdateAsync(message).ConfigureAwait(false);
-
-                return message;
-            }
-            catch (SQLiteException exp)
-            {
-                throw new DataBaseException(exp.Message, exp);
-            }
+                db.Connection.Update(message);
+            }, cancellationToken).ConfigureAwait(false);
+            return message;
         }
 
-        public async Task DeleteDecMessageAsync(EmailAddress email, Folder folder, uint id, CancellationToken cancellationToken)
+        public Task DeleteDecMessageAsync(EmailAddress email, Folder folder, uint id, CancellationToken cancellationToken)
         {
-            try
+            return WriteDatabaseAsync((db, ct) =>
             {
                 var path = CreatePath(email, folder.FullName);
-                var message = await Database.FindAsync<DecMessage>(x => x.Path == path && x.Id == id).ConfigureAwait(false);
-                await Database.DeleteAsync(message).ConfigureAwait(false);
-            }
-            catch (SQLiteException exp)
-            {
-                throw new DataBaseException(exp.Message, exp);
-            }
+                var message = db.Connection.Find<DecMessage>(x => x.Path == path && x.Id == id);
+                db.Connection.Delete(message);
+            }, cancellationToken);
         }
 
-        public async Task<bool> IsDecMessageExistsAsync(EmailAddress email, string folder, string hash, CancellationToken cancellationToken)
+        public Task<bool> IsDecMessageExistsAsync(EmailAddress email, string folder, string hash, CancellationToken cancellationToken)
         {
-            try
+            return ReadDatabaseAsync((connection, ct) =>
             {
                 var path = CreatePath(email, folder);
-
-                return await Database.FindAsync<DecMessage>(x => x.Path == path && x.Hash == hash).ConfigureAwait(false) != null;
-            }
-            catch (SQLiteException exp)
-            {
-                throw new DataBaseException(exp.Message, exp);
-            }
+                return connection.Find<DecMessage>(x => x.Path == path && x.Hash == hash) != null;
+            }, cancellationToken);
         }
 
         public async Task<DecMessage> AddDecMessageAsync(EmailAddress email, DecMessage message, CancellationToken cancellationToken)
@@ -897,20 +940,20 @@ namespace Tuvi.Core.DataStorage.Impl
             return message;
         }
 
-        public async Task AddMessageAsync(EmailAddress accountEmail, Entities.Message message, bool updateUnreadAndTotal, CancellationToken cancellationToken)
+        public Task AddMessageAsync(EmailAddress accountEmail, Entities.Message message, bool updateUnreadAndTotal, CancellationToken cancellationToken)
         {
-            string folderPath = message.Folder.FullName;
-            if (await IsMessageExistAsync(accountEmail, folderPath, message.Id, cancellationToken).ConfigureAwait(false))
+            return WriteDatabaseAsync((db, ct) =>
             {
-                throw new MessageAlreadyExistInDatabaseException();
-            }
-
-            await WriteDatabaseAsync((db, ct) =>
-            {
-                message.Path = CreatePath(accountEmail, folderPath);
+                string folderPath = message.Folder.FullName;
+                var path = CreatePath(accountEmail, folderPath);
+                if (db.Connection.Find<Entities.Message>(x => x.Path == path && x.Id == message.Id) != null)
+                {
+                    throw new MessageAlreadyExistInDatabaseException();
+                }
+                message.Path = path;
                 AddMessage(db, accountEmail, folderPath, message, updateUnreadAndTotal, ct);
 
-            }, cancellationToken).ConfigureAwait(false);
+            }, cancellationToken);
         }
 
         private void AddMessage(DbConnection db, EmailAddress accountEmail, string folder, Entities.Message message, bool updateUnreadAndTotal, CancellationToken cancellationToken)
@@ -979,6 +1022,7 @@ namespace Tuvi.Core.DataStorage.Impl
 
         public async Task UpdateMessagesAsync(EmailAddress email, IEnumerable<Entities.Message> messages, bool updateUnreadAndTotal, CancellationToken cancellationToken)
         {
+            CheckOperationAllowed();
             foreach (var message in messages)
             {
                 await UpdateMessageAsync(email, message, updateUnreadAndTotal, cancellationToken).ConfigureAwait(false);
@@ -1010,6 +1054,7 @@ namespace Tuvi.Core.DataStorage.Impl
 
         public Task AddMessageListAsync(EmailAddress email, string folder, IReadOnlyList<Entities.Message> messages, bool updateUnreadAndTotal, CancellationToken cancellationToken)
         {
+            CheckOperationAllowed();
             if (messages.Count == 0)
             {
                 return Task.CompletedTask;
@@ -1222,17 +1267,13 @@ namespace Tuvi.Core.DataStorage.Impl
             }, cancellationToken);
         }
 
-        public async Task<uint> GetMessagesCountAsync(EmailAddress email, string folder, CancellationToken cancellationToken = default)
+        public Task<uint> GetMessagesCountAsync(EmailAddress email, string folder, CancellationToken cancellationToken = default)
         {
-            try
+            return ReadDatabaseAsync((connection, ct) =>
             {
                 var path = CreatePath(email, folder);
-                return (uint)await Database.Table<Entities.Message>().Where(x => x.Path == path).CountAsync().ConfigureAwait(false);
-            }
-            catch (SQLiteException exp)
-            {
-                throw new DataBaseException(exp.Message, exp);
-            }
+                return (uint)connection.Table<Entities.Message>().Where(x => x.Path == path).Count();
+            }, cancellationToken);
         }
 
         public Task<Entities.Message> GetLatestMessageAsync(EmailAddress email, string folder, CancellationToken cancellationToken = default)
@@ -1279,6 +1320,7 @@ namespace Tuvi.Core.DataStorage.Impl
                                                                              Entities.Message lastMessage,
                                                                              CancellationToken cancellationToken)
         {
+            CheckOperationAllowed();
             var folderIds = folders.Select(x => x.Id).ToList(cancellationToken);
             if (folderIds.Count == 0)
             {
@@ -1390,6 +1432,7 @@ ORDER BY Date DESC, FolderId ASC, Message.Id DESC LIMIT ?4";
                                                                           Entities.Message lastMessage,
                                                                           CancellationToken cancellationToken)
         {
+            CheckOperationAllowed();
             var folders = new List<Folder>();
             if (folder is null)
             {
@@ -1503,9 +1546,23 @@ ORDER BY Date DESC, FolderId ASC, Message.Id DESC";
 
         public Task DeleteFolderAsync(EmailAddress email, string folder, CancellationToken cancellationToken)
         {
+            return DeleteFolderAsync(email, 0, folder, cancellationToken);
+        }
+
+        public Task DeleteFolderAsync(Account account, string folder, CancellationToken cancellationToken)
+        {
+            return DeleteFolderAsync(account.Email, account.Id, folder, cancellationToken);
+        }
+
+        private Task DeleteFolderAsync(EmailAddress email, int accountId, string folder, CancellationToken cancellationToken)
+        {
             return WriteDatabaseAsync((db, ct) =>
             {
                 var connection = db.Connection;
+                if (accountId != 0)
+                {
+                    FindAccountStrict(connection, email, accountId);
+                }
                 var path = CreatePath(email, folder);
                 var messages = connection.Table<Entities.Message>().Where(x => x.Path == path);
 
@@ -1665,7 +1722,7 @@ ORDER BY Date DESC, FolderId ASC, Message.Id DESC";
 
         public Task<int> GetUnreadMessagesCountAsync(EmailAddress accountEmail, string folder, CancellationToken cancellationToken)
         {
-            if (_isDisposed)
+            if (IsDisposed)
             {
                 return Task.FromResult(0);
             }
@@ -1840,6 +1897,10 @@ ORDER BY Date DESC, FolderId ASC, Message.Id DESC";
                 }, cancellationToken).ConfigureAwait(false);
                 return res;
             }
+            catch (DataBaseResetException)
+            {
+                throw;
+            }
 #pragma warning disable CA1031 // Do not catch general exception types
             catch
 #pragma warning restore CA1031 // Do not catch general exception types
@@ -1932,6 +1993,16 @@ ORDER BY Date DESC, FolderId ASC, Message.Id DESC";
 #pragma warning restore CS0618 // Only for SQLite and internal using
         }
 
+        private static Account FindAccountStrict(SQLiteConnection connection, EmailAddress accountEmail, int expectedId)
+        {
+            var account = FindAccountStrict(connection, accountEmail);
+            if (expectedId != 0 && account.Id != expectedId)
+            {
+                throw new AccountIsNotExistInDatabaseException();
+            }
+            return account;
+        }
+
         private static Account FindAccountStrict(SQLiteConnection connection, EmailAddress accountEmail)
         {
             var account = FindAccount(connection, accountEmail);
@@ -1958,7 +2029,7 @@ ORDER BY Date DESC, FolderId ASC, Message.Id DESC";
 
         public Task<int> GetContactUnreadMessagesCountAsync(EmailAddress contactEmail, CancellationToken cancellationToken)
         {
-            if (_isDisposed)
+            if (IsDisposed)
             {
                 return Task.FromResult(0);
             }
@@ -1988,57 +2059,57 @@ ORDER BY Date DESC, FolderId ASC, Message.Id DESC";
 
         private Task WriteDatabaseAsync(Action<DbConnection, CancellationToken> writeFunc, CancellationToken cancellationToken)
         {
-            CheckDisposed();
-            return DoCancellableTaskAsync(async (ct) =>
+            return WriteDatabaseAsync(writeFunc, accountDeletion: false, cancellationToken);
+        }
+
+        private async Task WriteDatabaseAsync(Action<DbConnection, CancellationToken> writeFunc, bool accountDeletion, CancellationToken cancellationToken)
+        {
+            var changeContext = new ChangeState(this);
+            await ExecuteDatabaseAsync((connection, ct) =>
             {
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    var changeContext = new ChangeState(this);
-                    await Database.RunInTransactionAsync((connection) =>
+                    connection.RunInTransaction(() =>
                     {
-                        CheckDisposed();
                         ct.ThrowIfCancellationRequested();
                         var dbConnection = new DbConnection(connection, changeContext);
                         writeFunc(dbConnection, ct);
-                    }).ConfigureAwait(false);
-                    changeContext.RaiseEvents();
-                }
-                catch (ObjectDisposedException)
-                {
-                    throw;
+                    });
                 }
                 catch (SQLiteException exp)
                 {
                     throw new DataBaseException(exp.Message, exp);
                 }
-            }, cancellationToken);
+                finally
+                {
+                    InvalidateCaches();
+                }
+            }, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                changeContext.RaiseEvents();
+            }
+            catch (Exception ex) when (accountDeletion)
+            {
+                throw new AccountDeletionCommittedException("Account deletion committed before its contact notification failed.", ex);
+            }
         }
 
         private Task<T> ReadDatabaseAsync<T>(Func<SQLiteConnection, CancellationToken, T> readFunc, CancellationToken cancellationToken)
         {
-            CheckDisposed();
-            return DoCancellableTaskAsync(async (ct) =>
+            return ExecuteDatabaseAsync((connection, ct) =>
             {
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    if (Database is null)
-                    {
-                        throw new DataBaseException("Database is not opened");
-                    }
                     T result = default;
-                    await Database.RunInTransactionAsync((connection) =>
+                    connection.RunInTransaction(() =>
                     {
-                        CheckDisposed();
                         ct.ThrowIfCancellationRequested();
                         result = readFunc(connection, ct);
-                    }).ConfigureAwait(false);
+                    });
                     return result;
-                }
-                catch (ObjectDisposedException)
-                {
-                    throw;
                 }
                 catch (SQLiteException exp)
                 {
@@ -2047,26 +2118,36 @@ ORDER BY Date DESC, FolderId ASC, Message.Id DESC";
             }, cancellationToken);
         }
 
-        public async Task<Settings> GetSettingsAsync(CancellationToken cancellationToken)
+        public Task<Settings> GetSettingsAsync(CancellationToken cancellationToken)
         {
-            var settings = new Settings();
-
-            foreach (var prop in settings.GetType().GetProperties())
+            return ReadDatabaseAsync((connection, ct) =>
             {
-                var option = await Database.FindAsync<SettingsTable>(x => x.Key == prop.Name).ConfigureAwait(false);
-                prop.SetValue(settings, option != null ? option.Value : 0);
-            }
-
-            return settings;
+                var settings = new Settings();
+                foreach (var prop in settings.GetType().GetProperties())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var option = connection.Find<SettingsTable>(x => x.Key == prop.Name);
+                    prop.SetValue(settings, option != null ? option.Value : 0);
+                }
+                return settings;
+            }, cancellationToken);
         }
 
-        public async Task SetSettingsAsync(Settings settings, CancellationToken cancellationToken)
+        public Task SetSettingsAsync(Settings settings, CancellationToken cancellationToken)
         {
-            foreach (var prop in settings.GetType().GetProperties())
+            return WriteDatabaseAsync((db, ct) =>
             {
-                var option = new SettingsTable { Key = prop.Name, Value = (int)prop.GetValue(settings) };
-                await Database.InsertOrReplaceAsync(option).ConfigureAwait(false);
-            }
+                foreach (var prop in settings.GetType().GetProperties())
+                {
+                    ct.ThrowIfCancellationRequested();
+                    var option = new SettingsTable
+                    {
+                        Key = prop.Name,
+                        Value = (int)prop.GetValue(settings)
+                    };
+                    db.Connection.InsertOrReplace(option);
+                }
+            }, cancellationToken);
         }
 
         public async Task UpdateAccountEmailAsync(EmailAddress prev, EmailAddress email, CancellationToken cancellationToken)
@@ -2095,6 +2176,7 @@ ORDER BY Date DESC, FolderId ASC, Message.Id DESC";
 
         public Task AddOrUpdateMessagesAsync(int accountId, IReadOnlyList<Proton.Message> messages, CancellationToken cancellationToken)
         {
+            CheckOperationAllowed();
             if (messages.Count == 0)
             {
                 return Task.CompletedTask;
@@ -2256,6 +2338,7 @@ ORDER BY Date DESC, FolderId ASC, Message.Id DESC";
 
         public Task AddMessageIDs(int accountId, IReadOnlyList<string> ids, CancellationToken cancellationToken)
         {
+            CheckOperationAllowed();
             if (ids.Count == 0)
             {
                 return Task.CompletedTask;
@@ -2287,6 +2370,7 @@ ORDER BY Date DESC, FolderId ASC, Message.Id DESC";
 
         public Task DeleteMessageByMessageIdsAsync(int accountId, IReadOnlyList<string> ids, CancellationToken cancellationToken)
         {
+            CheckOperationAllowed();
             if (ids.Count == 0)
             {
                 return Task.CompletedTask;
@@ -2305,6 +2389,7 @@ ORDER BY Date DESC, FolderId ASC, Message.Id DESC";
 
         public Task DeleteMessagesByIds(int accountId, IReadOnlyList<uint> ids, string labelId, CancellationToken cancellationToken)
         {
+            CheckOperationAllowed();
             if (ids.Count == 0)
             {
                 return Task.CompletedTask;
