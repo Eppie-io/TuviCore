@@ -8,6 +8,7 @@
     <Project Path="Tuvi.Core.Dec.Bitcoin/Tuvi.Core.Dec.Bitcoin.csproj" />
     <Project Path="Tuvi.Core.Dec.Ethereum/Tuvi.Core.Dec.Ethereum.csproj" />
     <Project Path="Tuvi.Core.Dec.Impl/Tuvi.Core.Dec.Impl.csproj" />
+    <Project Path="Tuvi.Core.Dec.Sbbs.Impl/Tuvi.Core.Dec.Sbbs.Impl.csproj" />
     <Project Path="Tuvi.Core.Dec.Names/Tuvi.Core.Dec.Names.csproj" />
     <Project Path="Tuvi.Core.Dec.Web.Impl/Tuvi.Core.Dec.Web.Impl.csproj" />
     <Project Path="Tuvi.Core.Dec/Tuvi.Core.Dec.csproj" />
@@ -24,6 +25,10 @@
     <Project Path="Tuvi.Proton/Tuvi.Proton.csproj" />
   </Folder>
   <Folder Name="/Modules/">
+    <Project Path="../gitmodules/TuviSBBS/src/Tuvi.SBBS.Client/Tuvi.SBBS.Client.csproj" />
+    <Project Path="../gitmodules/TuviSBBS/src/Tuvi.SBBS.Cryptography/Tuvi.SBBS.Cryptography.csproj" />
+    <Project Path="../gitmodules/TuviSBBS/src/Tuvi.SBBS.Protocol/Tuvi.SBBS.Protocol.csproj" />
+    <Project Path="../gitmodules/TuviSBBS/src/Tuvi.SBBS/Tuvi.SBBS.csproj" />
     <Project Path="../gitmodules/proton-cs-client/gitmodules/TuviAuthProtonLib/gitmodules/TuviRestClientLib/source/TuviRestClientLib/TuviRestClientLib.csproj" />
     <Project Path="../gitmodules/proton-cs-client/gitmodules/TuviAuthProtonLib/gitmodules/TuviSRPLib/TuviSRPLib/ProtonBase64Lib/ProtonBase64Lib.csproj" />
     <Project Path="../gitmodules/proton-cs-client/gitmodules/TuviAuthProtonLib/gitmodules/TuviSRPLib/TuviSRPLib/TuviSRPLib/TuviSRPLib.csproj" />

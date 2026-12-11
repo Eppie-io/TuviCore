@@ -22,6 +22,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using NUnit.Framework;
 using Tuvi.Core.Entities;
+using TuviPgpLib.Entities;
 
 namespace Tuvi.Core.DataStorage.Tests
 {
@@ -34,6 +35,65 @@ namespace Tuvi.Core.DataStorage.Tests
             TestData.Setup();
 
             await CreateDataStorageAsync().ConfigureAwait(true);
+        }
+
+        [TestCase(0, false)]
+        [TestCase(1, false)]
+        [TestCase(2, false)]
+        [TestCase(3, false)]
+        [TestCase(0, true)]
+        [TestCase(1, true)]
+        [TestCase(2, true)]
+        [TestCase(3, true)]
+        public async Task StaleAccountWritesPreserveTheReplacement(int operation, bool replace)
+        {
+            using var db = GetDataStorage();
+            await db.OpenAsync(Password).ConfigureAwait(false);
+            var original = TestData.AccountWithFolder;
+            await db.AddAccountAsync(original).ConfigureAwait(false);
+            int originalId = original.Id;
+            await db.DeleteAccountAsync(original).ConfigureAwait(false);
+            var replacement = TestData.CreateAccount();
+            replacement.Email = original.Email;
+            var inbox = new Folder("Inbox", FolderAttributes.Inbox) { Account = replacement };
+            replacement.FoldersStructure.Add(inbox);
+            replacement.DefaultInboxFolder = inbox;
+            replacement.AuthData = new BasicAuthData { Password = "Replacement password" };
+            var message = new Message
+            {
+                Id = 7,
+                Folder = inbox,
+                Subject = "Replacement subject",
+                TextBody = "Replacement body"
+            };
+            if (replace)
+            {
+                await db.AddAccountAsync(replacement).ConfigureAwait(false);
+                await db.AddMessageAsync(replacement.Email, message).ConfigureAwait(false);
+            }
+            db.SavePgpPublicKeys(new PgpPublicKeyBundle { Data = new byte[] { 1, 4, 9 } });
+            db.SavePgpSecretKeys(new PgpSecretKeyBundle { Data = new byte[] { 2, 5, 8 } });
+            original.AuthData = new BasicAuthData { Password = "Stale password" };
+
+            await Assert.ThrowsAsync<AccountIsNotExistInDatabaseException>(() => operation == 0
+                ? db.DeleteFolderAsync(original, inbox.FullName)
+                : operation == 1 ? db.DeleteAccountAsync(original)
+                : operation == 2 ? db.UpdateAccountAuthAsync(original) : db.UpdateAccountAsync(original)).ConfigureAwait(false);
+
+            Assert.That(original.Id, Is.EqualTo(originalId));
+            Assert.That((await db.GetPgpPublicKeysAsync().ConfigureAwait(false)).Data, Is.EqualTo(new byte[] { 1, 4, 9 }));
+            Assert.That((await db.GetPgpSecretKeysAsync().ConfigureAwait(false)).Data, Is.EqualTo(new byte[] { 2, 5, 8 }));
+            if (!replace)
+            {
+                Assert.That(await db.ExistsAccountWithEmailAddressAsync(original.Email).ConfigureAwait(false), Is.False);
+                return;
+            }
+            var stored = await db.GetAccountAsync(replacement.Email).ConfigureAwait(false);
+            Assert.That(stored.Id, Is.EqualTo(replacement.Id));
+            Assert.That(((BasicAuthData)stored.AuthData).Password, Is.EqualTo("Replacement password"));
+            var storedMessage = await db.GetMessageAsync(replacement.Email, inbox.FullName, message.Id).ConfigureAwait(false);
+            Assert.That(storedMessage.Subject, Is.EqualTo(message.Subject));
+            Assert.That(storedMessage.TextBody, Is.EqualTo(message.TextBody));
         }
 
         [Test]

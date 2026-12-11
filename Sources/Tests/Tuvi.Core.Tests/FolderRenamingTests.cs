@@ -84,6 +84,7 @@ namespace Tuvi.Core.Tests
 
         private void SetupAccount(Account account)
         {
+            account.Id = 1;
             var accountsList = new List<Account> { account };
             _dataStorageMock.Setup(a => a.GetAccountsAsync(It.IsAny<CancellationToken>())).ReturnsAsync(accountsList);
             _dataStorageMock.Setup(a => a.GetAccountAsync(account.Email, It.IsAny<CancellationToken>()))
@@ -210,7 +211,7 @@ namespace Tuvi.Core.Tests
 
             using var core = CreateCore();
 
-            var inboxFolder = new Folder("INBOX", FolderAttributes.Inbox);
+            var inboxFolder = new Folder("INBOX", FolderAttributes.Inbox) { Account = account };
 
             // Act & Assert
             Func<Task> act = async () => await core.RenameFolderAsync(account.Email, inboxFolder, "NewName").ConfigureAwait(false);
@@ -235,7 +236,7 @@ namespace Tuvi.Core.Tests
             };
             SetupAccount(protonAccount);
 
-            var testFolder = new Folder("TestFolder", FolderAttributes.None);
+            var testFolder = new Folder("TestFolder", FolderAttributes.None) { Account = protonAccount };
 
             _mailBoxMock.Setup(m => m.RenameFolderAsync(It.IsAny<Folder>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
                 .ThrowsAsync(new NotSupportedException("Renaming folders in Proton Mail is not supported."));
@@ -274,7 +275,7 @@ namespace Tuvi.Core.Tests
             };
             SetupAccount(decAccount);
 
-            var testFolder = new Folder("TestFolder", FolderAttributes.None);
+            var testFolder = new Folder("TestFolder", FolderAttributes.None) { Account = decAccount };
 
             _mailBoxMock.Setup(m => m.RenameFolderAsync(It.IsAny<Folder>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
                 .ThrowsAsync(new NotSupportedException("DEC protocol does not support folder renaming."));

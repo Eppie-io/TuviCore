@@ -32,9 +32,9 @@ namespace Tuvi.Core.Impl
             IBackupManager backupManager,
             ICredentialsManager credentialsManager,
             ImplementationDetailsProvider implementationDetailsProvider,
-            IDecStorageClient decStorageClient)
+            IDecStorageClient decStorageClient, IDecDeliveryTransportFactory deliveryTransportFactory = null)
         {
-            return new TuviMail(mailBoxFactory, mailServerTester, dataStorage, securityManager, backupManager, credentialsManager, implementationDetailsProvider, decStorageClient);
+            return new TuviMail(mailBoxFactory, mailServerTester, dataStorage, securityManager, backupManager, credentialsManager, implementationDetailsProvider, decStorageClient, deliveryTransportFactory);
         }
     }
 }

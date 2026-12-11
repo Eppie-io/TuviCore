@@ -35,15 +35,17 @@ namespace Tuvi
         private readonly IProtonMailBoxFactory _protonMailBoxFactory;
         private readonly IDecStorageClient _decClient;
         private readonly IPublicKeyService _publicKeyService;
+        private readonly IDecDeliveryTransportFactory _deliveryTransport;
         private IStorage ProtonStorage => _dataStorage as IStorage;
 
-        public MailBoxFactory(IDataStorage dataStorage, ICredentialsManager credentialsManager, IDecStorageClient decClient, IPublicKeyService publicKeyService, IProtonMailBoxFactory protonMailBoxFactory)
+        public MailBoxFactory(IDataStorage dataStorage, ICredentialsManager credentialsManager, IDecStorageClient decClient, IPublicKeyService publicKeyService, IProtonMailBoxFactory protonMailBoxFactory, IDecDeliveryTransportFactory deliveryTransport = null)
         {
             _dataStorage = dataStorage ?? throw new ArgumentNullException(nameof(dataStorage));
             _credentialsManager = credentialsManager ?? throw new ArgumentNullException(nameof(credentialsManager));
             _decClient = decClient ?? throw new ArgumentNullException(nameof(decClient));
             _publicKeyService = publicKeyService ?? throw new ArgumentNullException(nameof(publicKeyService));
             _protonMailBoxFactory = protonMailBoxFactory ?? throw new ArgumentNullException(nameof(protonMailBoxFactory));
+            _deliveryTransport = deliveryTransport;
         }
 
         public IMailBox CreateMailBox(Account account)
@@ -51,7 +53,7 @@ namespace Tuvi
             var type = account.Type;
             if (type == MailBoxType.Hybrid || type == MailBoxType.Dec)
             {
-                return Tuvi.Core.Dec.Impl.MailBoxCreator.Create(account, _dataStorage, _decClient, _publicKeyService);
+                return Tuvi.Core.Dec.Impl.MailBoxCreator.Create(account, _dataStorage, _decClient, _publicKeyService, _deliveryTransport?.Create(account));
             }
             var credentialsProvider = _credentialsManager.CreateCredentialsProvider(account);
             if (type == MailBoxType.Proton)
